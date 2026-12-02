@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>按接口地址查找类</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    font: var(--openidea-font-size, 13px)/1.5 var(--openidea-font-ui, system-ui, sans-serif);
+    color: var(--openidea-fg, #ddd);
+    background: var(--openidea-bg, transparent);
+    display: flex; flex-direction: column;
+  }
+  header { padding: 14px 16px 8px; display: flex; gap: 6px; }
+  input {
+    flex: 1; font: inherit; color: var(--openidea-fg, inherit);
+    font-family: var(--openidea-font-mono, ui-monospace, monospace);
+    background: var(--openidea-bg-input, transparent);
+    border: 1px solid var(--openidea-border, #555); border-radius: 4px; padding: 5px 8px; min-width: 0;
+  }
+  input:focus, button:focus-visible, li:focus-visible { outline: 2px solid var(--openidea-focus-ring, #48f); outline-offset: -1px; }
+  button {
+    font: inherit; padding: 4px 12px; border-radius: 4px; cursor: pointer; white-space: nowrap;
+    color: var(--openidea-fg, inherit); background: transparent; border: 1px solid var(--openidea-border, #555);
+  }
+  button:hover:not(:disabled) { background: var(--openidea-bg-hover, rgba(127,127,127,.15)); }
+  button.primary { background: var(--openidea-accent, #3574f0); color: var(--openidea-fg-on-accent, #fff); border-color: transparent; }
+  button:disabled { opacity: .5; cursor: default; }
+  #status { padding: 0 16px 6px; color: var(--openidea-fg-muted, #999); font-size: 12px; min-height: 1.5em; }
+  #status.error { color: var(--openidea-danger, #e55); }
+  main { flex: 1; overflow: auto; padding: 0 8px 8px; }
+  ul { list-style: none; margin: 0; padding: 0; }
+  li {
+    padding: 6px 8px; border-radius: 4px; display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; cursor: default;
+  }
+  li:hover, li.sel { background: var(--openidea-bg-hover, rgba(127,127,127,.15)); }
+  .path { font-family: var(--openidea-font-mono, ui-monospace, monospace); word-break: break-all; }
+  .path mark { background: none; color: var(--openidea-accent, #3574f0); font-weight: 600; }
+  .verb { font-size: 11px; padding: 0 5px; border-radius: 3px; border: 1px solid var(--openidea-border, #555);
+          color: var(--openidea-fg-muted, #999); margin-right: 6px; }
+  .cls { grid-column: 1; color: var(--openidea-fg-muted, #999); font-size: 12px; word-break: break-all; }
+  .cls b { color: var(--openidea-fg, inherit); font-weight: 500; }
+  .where { grid-column: 1; color: var(--openidea-fg-muted, #999); font-size: 11px; opacity: .8; word-break: break-all; }
+  .acts { grid-row: 1 / span 3; grid-column: 2; display: flex; flex-direction: column; gap: 4px; justify-content: center; }
+  .acts button { padding: 2px 10px; font-size: 12px; }
+  .exact { border-left: 3px solid var(--openidea-success, #5a5); }
+  .empty { padding: 20px 12px; color: var(--openidea-fg-muted, #999); white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<header>
+  <input id="q" placeholder="接口地址、前端 action 或类名，例如 uapbd/supplier/query、/nccloud/pu/est/queryfeeexp.do" autocomplete="off" spellcheck="false">
+  <button id="go" class="primary">查找</button>
+  <button id="refresh" title="重新读取 Home 里所有 jar（Home 补丁更新后用）">重建索引</button>
+</header>
+<div id="status"></div>
+<main><ul id="list"></ul><div id="empty" class="empty" hidden></div></main>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const send = (msg) => openidea.postMessage(JSON.stringify(msg));
+  const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  let busy = false;
+
+  function status(text, error) {
+    $('status').textContent = text || '';
+    $('status').className = error ? 'error' : '';
+  }
+
+  function search(refresh) {
+    const query = $('q').value.trim();
+    if (!query || busy) return;
+    busy = true;
+    $('go').disabled = $('refresh').disabled = true;
+    status(refresh ? '正在重新读取 Home 的所有 jar…' : '正在查找…（第一次会读取 Home 的所有 jar，约 10 秒）');
+    send({ op: 'api-find', query, refresh: !!refresh });
+  }
+
+  function highlight(path, query) {
+    const q = query.toLowerCase().replace(/\.do$/, '').split(/[\/.]/).filter(Boolean);
+    return path.split('/').map((seg) => {
+      const s = seg.toLowerCase();
+      return q.some((x) => x === s || (x.length >= 4 && s.includes(x))) ? '<mark>' + esc(seg) + '</mark>' : esc(seg);
+    }).join('/');
+  }
+
+  function copy(text) {
+    const done = () => status('已复制：' + text + '（在 Navigate → Class 里粘贴即可打开，作用域选 All Places）');
+    const fallback = () => {
+      const t = document.createElement('textarea');
+      t.value = text;
+      t.style.position = 'fixed'; t.style.opacity = '0';
+      document.body.appendChild(t);
+      t.select();
+      let ok = false;
+      try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+      t.remove();
+      if (ok) done(); else status('无法写入剪贴板，请手动复制：' + text, true);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, fallback);
+    } else {
+      fallback();
+    }
+  }
+
+  function render(v) {
+    const list = $('list');
+    list.innerHTML = '';
+    const rows = v.results || [];
+    $('empty').hidden = rows.length > 0;
+    if (!rows.length) {
+      $('empty').textContent = '没有找到「' + v.query + '」。\n\n这个地址在当前 Home 和项目的 @Path 接口与前端 action.xml 里都不存在：请确认地址拼写，或它是否来自别的 Home / 补丁。也可以只输入方法名或其中一段（如 supplier）再找。';
+    }
+    rows.forEach((r, i) => {
+      const li = document.createElement('li');
+      li.tabIndex = 0;
+      if (r.score >= 1000) li.classList.add('exact');
+      const simple = r.className.slice(r.className.lastIndexOf('.') + 1);
+      const pkg = r.className.slice(0, r.className.length - simple.length);
+      li.innerHTML =
+        '<div class="path">' + (r.verb ? '<span class="verb">' + esc(r.verb === 'ACTION' ? '前端' : r.verb) + '</span>' : '') +
+          highlight(r.url || r.path, v.query) + '</div>' +
+        '<div class="acts">' +
+          (r.source ? '<button data-act="open">打开源码</button>' : '') +
+          '<button data-act="copy">复制类名</button>' +
+        '</div>' +
+        '<div class="cls">' + esc(pkg) + '<b>' + esc(simple) + '</b>' + (r.method ? '#' + esc(r.method) : '') + (r.label ? ' · ' + esc(r.label) : '') + '</div>' +
+        '<div class="where">' + (r.source ? '项目源码 · ' : 'Home · ') + esc(r.where) + (r.line ? ':' + r.line : '') + '</div>';
+      li.addEventListener('click', (e) => {
+        const act = e.target.dataset && e.target.dataset.act;
+        if (act === 'open') send({ op: 'open', file: r.where, line: r.line || 1 });
+        else if (act === 'copy') copy(r.className);
+      });
+      li.addEventListener('dblclick', () => r.source ? send({ op: 'open', file: r.where, line: r.line || 1 }) : copy(r.className));
+      li.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') li.dispatchEvent(new MouseEvent('dblclick'));
+        if (e.key === 'ArrowDown' && li.nextSibling) li.nextSibling.focus();
+        if (e.key === 'ArrowUp') (li.previousSibling || $('q')).focus();
+      });
+      list.appendChild(li);
+    });
+    const exact = rows.filter((r) => r.score >= 1000).length;
+    status((exact ? '完全匹配 ' + exact + ' 个' : '没有完全匹配的地址，下面是相近的') +
+      (rows.length ? '，共显示 ' + rows.length + ' / ' + v.matches + ' 个' : '') +
+      ' · 已索引 ' + v.total + ' 个接口（' + v.jars + ' 个 jar/目录' + (v.jarsRead ? '，本次读取 ' + v.jarsRead + ' 个' : '') + '）· ' + v.ms + ' ms');
+  }
+
+  openidea.onMessage((raw) => {
+    let v;
+    try { v = JSON.parse(raw); } catch (e) { return; }
+    if (v.op === 'api-find') {
+      busy = false;
+      $('go').disabled = $('refresh').disabled = false;
+      if (!v.ok) { status(v.error || '查找失败', true); return; }
+      render(v);
+    } else if (v.op === 'open') {
+      if (!v.ok) status(v.error || '打开失败', true);
+      else if (openidea.dialog) openidea.dialog.close();
+    } else if (v.op === 'ready' && !v.ok) {
+      status(v.error, true);
+    }
+  });
+
+  $('go').addEventListener('click', () => search(false));
+  $('refresh').addEventListener('click', () => search(true));
+  $('q').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') search(false);
+    if (e.key === 'ArrowDown' && $('list').firstChild) { e.preventDefault(); $('list').firstChild.focus(); }
+  });
+  $('q').focus();
+  send({ op: 'ready' });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,161 @@
+id = "nccstudio.yonbuilder-premium"
+name = "YonBuilder Premium Studio"
+version = "0.8.0"
+description = "YonBIP 高级版（NC Cloud）开发工具的 OpenIDEA 版：Home 配置、数据源配置与连接测试、更新 Home 类路径、生成中间件启动/调试配置、按接口地址或前端 action 查找类、复制鉴权/upm/rest 和 resources 到 Home、导出补丁包。"
+authors = ["YonBuilder Premium Studio for OpenIDEA"]
+license = "Apache-2.0"
+categories = ["frameworks", "tools"]
+change-notes = "0.8.0 — 新增「复制鉴权、upm、rest文件到Home」「复制resources目录下文件到Home」（项目视图右键，按所选组件或整个项目）和「导出补丁包」（项目视图右键导出所选文件/目录，或在提交窗口导出本次提交的文件；按 NCC 补丁结构打包 class、源码、配置、SQL，生成 installpatch.xml、packmetadata.xml、readme.txt）。0.7.0 — 「YonBIP接口」也能查前端请求：按 action.xml 把 /nccloud/pu/est/queryfeeexp.do 或 pu.est.queryfeeexp 对应到 Action 类（项目 src/client/yyconfig、Home 的 WEB-INF/extend/yyconfig、WEB-INF/classes、WEB-INF/lib 的 jar、external/classes），项目里有源码的直接打开 Action 类，否则打开项目里的 xml 或复制类名；也可以直接输入完整类名。0.6.1 — GBK 编码的源码也能从「YonBIP接口」打开；搜索出错时直接显示原因。0.6.0 — 接口查找集成到全局搜索：按两次 Shift →「YonBIP接口」页输入接口地址/类名/方法名，项目源码直接跳转，Home 里的类复制类名；项目源码里的 @Path 接口同时出现在「All」和 Endpoints 中。更新Home类路径时自动重建接口索引。0.5.0 — 新增「按接口地址查找类」（Tools 菜单，Ctrl+Alt+U）：输入 uapbd/supplier/query、/nccloud/api/... 或方法名，找到 @Path 对应的类和方法（项目源码 + Home 的所有 jar，带缓存）；源码可直接打开。0.4.1 — 生成或修改启动配置后提示重新打开项目（OpenIDEA 只在打开项目时读取 run.toml）；配置没变时不重写 run.toml。0.4.0 — Home配置 新增「数据源」页：读取 Home 的 prop.xml，测试连接，保存/复制/设为 design/删除数据源，设置基准库（同原插件）。0.3.0 — 第一次打开 Home配置 时读取原 IDEA 插件的配置（.idea/NCHomeConfigSetting.xml、中间件运行配置、.nc-home-config.json）；新增「其他 VM 参数」。0.2.0 — 启动配置直接写入 .openidea/run.toml（带模块，可直接 Run / Debug），自动选择本机匹配的 JDK；不再需要 ide.commands 权限。0.1.0 — 第一阶段：Home 配置、更新 Home 类路径（.classpath）、生成中间件 Run/Debug 配置。"
+engines.openidea = "^1.19"
+wasm = "dist/plugin.wasm"
+activation = ["on-command:*"]
+
+[capabilities]
+required = ["storage", "project.read", "process:java", "clipboard", "vcs.read"]
+
+[capabilities.reasons]
+"storage" = "按项目保存 Home 配置（Home 路径、hotwebs、排除模块、堆内存）。"
+"project.read" = "读取当前项目的根目录，把 .classpath 和启动配置写到这个项目里。"
+"clipboard" = "在全局搜索「YonBIP接口」页选中 Home jar 里的接口时，复制它的类名，便于用 Navigate → Class 打开。"
+"vcs.read" = "在提交窗口「导出补丁包」时读取本次提交包含的文件列表。"
+"process:java" = "运行插件自带的 nccstudio-helper.jar（源码在仓库 helper/）：扫描 Home 的类库生成 .classpath 和启动配置、读写 Home 的数据源配置并测试数据库连接、建立接口索引、把组件文件复制到 Home、导出补丁包。只在用户执行命令时运行，不联网（测试连接除外，只连用户配置的数据库）。"
+
+[[contributes.commands]]
+id = "home-config"
+title = "Home配置"
+category = "YonBIP高级版"
+
+[[contributes.commands]]
+id = "update-classpath"
+title = "更新Home类路径"
+category = "YonBIP高级版"
+
+[[contributes.commands]]
+id = "server-config"
+title = "生成中间件启动配置"
+category = "YonBIP高级版"
+
+[[contributes.commands]]
+id = "api-find"
+title = "按接口地址查找类"
+category = "YonBIP高级版"
+
+[[contributes.commands]]
+id = "api-index"
+title = "重建接口索引"
+category = "YonBIP高级版"
+
+[[contributes.commands]]
+id = "api-open"
+title = "打开接口源码"
+category = "YonBIP高级版"
+
+[[contributes.commands]]
+id = "api-copy"
+title = "复制接口类名"
+category = "YonBIP高级版"
+
+[[contributes.commands]]
+id = "copy-config"
+title = "复制鉴权、upm、rest文件到Home"
+category = "YonBIP高级版"
+
+[[contributes.commands]]
+id = "copy-resources"
+title = "复制resources目录下文件到Home"
+category = "YonBIP高级版"
+
+[[contributes.commands]]
+id = "patch-export"
+title = "导出补丁包"
+category = "YonBIP高级版"
+
+[[contributes.commands]]
+id = "patch-export-commit"
+title = "导出补丁包（本次提交的文件）"
+category = "YonBIP高级版"
+
+[[contributes.commands]]
+id = "helper-check"
+title = "检查 Java 辅助进程"
+category = "YonBIP高级版"
+
+[[contributes.menus]]
+menu = "tools"
+command = "home-config"
+
+[[contributes.menus]]
+menu = "tools"
+command = "api-find"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "home-config"
+submenu = "YonBIP高级版项目工具"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "update-classpath"
+submenu = "YonBIP高级版项目工具"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "server-config"
+submenu = "YonBIP高级版项目工具"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "copy-config"
+submenu = "YonBIP高级版项目工具"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "copy-resources"
+submenu = "YonBIP高级版项目工具"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "patch-export"
+submenu = "YonBIP高级版项目工具"
+
+[[contributes.menus]]
+menu = "commit.message"
+command = "patch-export-commit"
+
+[[contributes.keymaps]]
+command = "api-find"
+key = "Ctrl+Alt+U"
+mac = "Ctrl+Alt+U"
+
+[[contributes.keymaps]]
+command = "home-config"
+key = "Alt+H"
+mac = "Alt+H"
+
+[[contributes.dialogs]]
+id = "home"
+title = "Home配置"
+web = "web/home.html"
+width = 760
+height = 660
+
+[[contributes.dialogs]]
+id = "api"
+title = "按接口地址查找类"
+web = "web/api.html"
+width = 820
+height = 600
+
+[[contributes.dialogs]]
+id = "patch"
+title = "导出补丁包"
+web = "web/patch.html"
+width = 900
+height = 720
+
+[[contributes.searchCategories]]
+id = "api"
+title = "YonBIP接口"
+
+[[contributes.endpoints]]
+files = ["**/*.java"]

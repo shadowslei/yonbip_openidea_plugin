@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>导出补丁包</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    font: var(--openidea-font-size, 13px)/1.5 var(--openidea-font-ui, system-ui, sans-serif);
+    color: var(--openidea-fg, #ddd);
+    background: var(--openidea-bg, transparent);
+    display: flex; flex-direction: column;
+  }
+  main { flex: 1; overflow: auto; padding: 12px 20px 8px; }
+  .tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--openidea-border, #555); margin-bottom: 12px; }
+  .tab {
+    padding: 6px 14px; cursor: pointer; border: 1px solid transparent; border-bottom: none;
+    border-radius: 4px 4px 0 0; color: var(--openidea-fg-muted, #999); background: transparent; margin-bottom: -1px;
+  }
+  .tab.on { color: var(--openidea-fg, inherit); border-color: var(--openidea-border, #555); background: var(--openidea-bg, transparent); }
+  .pane[hidden] { display: none; }
+  .grid { display: grid; grid-template-columns: 96px 1fr 96px 1fr; gap: 8px 10px; align-items: center; }
+  .grid .wide { grid-column: 2 / 5; }
+  label.k { color: var(--openidea-fg-muted, #999); text-align: right; }
+  label.k.req::before { content: "* "; color: var(--openidea-danger, #e55); }
+  .row { display: flex; gap: 6px; align-items: center; }
+  input, select, textarea {
+    font: inherit; color: var(--openidea-fg, inherit);
+    background: var(--openidea-bg-input, transparent);
+    border: 1px solid var(--openidea-border, #555); border-radius: 4px;
+    padding: 3px 8px; min-width: 0; width: 100%;
+  }
+  input[type=checkbox] { width: auto; margin: 0 4px 0 0; }
+  textarea { resize: vertical; min-height: 3.2em; }
+  input:focus, select:focus, textarea:focus, button:focus-visible { outline: 2px solid var(--openidea-focus-ring, #48f); outline-offset: -1px; }
+  input[readonly] { color: var(--openidea-fg-muted, #999); }
+  .mono { font-family: var(--openidea-font-mono, ui-monospace, monospace); }
+  button {
+    font: inherit; padding: 3px 12px; border-radius: 4px; cursor: pointer; white-space: nowrap;
+    color: var(--openidea-fg, inherit); background: transparent;
+    border: 1px solid var(--openidea-border, #555);
+  }
+  button:hover:not(:disabled) { background: var(--openidea-bg-hover, rgba(127,127,127,.15)); }
+  button.primary { background: var(--openidea-accent, #3574f0); color: var(--openidea-fg-on-accent, #fff); border-color: transparent; }
+  button:disabled { opacity: .5; cursor: default; }
+  h3 { font-size: 12px; font-weight: 600; margin: 14px 0 6px; color: var(--openidea-fg-muted, #999); }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 3px 6px; border-bottom: 1px solid var(--openidea-border, #555); vertical-align: middle; }
+  th { font-weight: 600; color: var(--openidea-fg-muted, #999); font-size: 12px; }
+  td.path { word-break: break-all; }
+  td.missing { color: var(--openidea-danger, #e55); }
+  .files { max-height: 170px; overflow: auto; border: 1px solid var(--openidea-border, #555); border-radius: 4px; }
+  .files td input { padding: 1px 6px; }
+  .muted { color: var(--openidea-fg-muted, #999); font-size: 12px; }
+  .checks { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+  .checks label { display: inline-flex; align-items: center; white-space: nowrap; }
+  #info { margin-top: 10px; white-space: pre-wrap; min-height: 1.5em; }
+  #info.error { color: var(--openidea-danger, #e55); }
+  #info.success { color: var(--openidea-success, #5a5); }
+  #info.warn { color: var(--openidea-warning, #c90); }
+  footer {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    padding: 10px 20px; border-top: 1px solid var(--openidea-border, #555);
+  }
+  footer .root { color: var(--openidea-fg-muted, #999); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  footer .actions { display: flex; gap: 8px; flex-shrink: 0; }
+</style>
+</head>
+<body>
+<main>
+  <div class="tabs">
+    <button class="tab on" data-tab="basePane">基本信息</button>
+    <button class="tab" data-tab="scopePane">适用范围</button>
+    <button class="tab" data-tab="bugPane">BUG 信息</button>
+    <button class="tab" data-tab="notePane">安装说明</button>
+  </div>
+
+  <section class="pane" id="basePane">
+    <div class="muted" id="source">导出的文件</div>
+    <div class="files">
+      <table>
+        <thead><tr><th>文件 / 目录</th><th style="width:170px">模块</th></tr></thead>
+        <tbody id="files"></tbody>
+      </table>
+    </div>
+    <div class="muted" id="output" style="margin:4px 0 10px"></div>
+
+    <div class="grid">
+      <label class="k req" for="patchName">补丁名称</label>
+      <input id="patchName" class="wide">
+      <label class="k" for="patchId">补丁 ID</label>
+      <input id="patchId" class="wide mono" readonly>
+      <label class="k req" for="exportPath">导出目录</label>
+      <div class="row wide"><input id="exportPath" class="mono"><button id="browse">浏览…</button></div>
+      <label class="k" for="patchType">补丁类型</label>
+      <select id="patchType"></select>
+      <label class="k" for="priority">补丁优先级</label>
+      <select id="priority"></select>
+      <label class="k req" for="provider">提供者</label>
+      <input id="provider">
+      <label class="k req" for="department">提供者部门</label>
+      <input id="department">
+      <label class="k" for="editModule">修改模块</label>
+      <input id="editModule">
+      <label class="k" for="keyword">搜索关键字</label>
+      <input id="keyword">
+      <label class="k" for="referPatch">参照补丁</label>
+      <input id="referPatch">
+      <label class="k" for="relyPatch">依赖补丁</label>
+      <input id="relyPatch">
+      <label class="k" for="patchDesc">补丁描述</label>
+      <textarea id="patchDesc" class="wide" rows="2"></textarea>
+      <span></span>
+      <div class="checks wide">
+        <label><input type="checkbox" id="includeSrc" checked>包含源码</label>
+        <label><input type="checkbox" id="needDeploy">需要部署</label>
+        <label><input type="checkbox" id="rebuildAppletJar">需要重新生成客户端 Applet Jar</label>
+      </div>
+    </div>
+  </section>
+
+  <section class="pane" id="scopePane" hidden>
+    <h3>适用产品版本</h3>
+    <div class="checks" id="applyVersion"></div>
+    <h3>适用操作系统</h3>
+    <div class="checks" id="canAppliedOS"></div>
+    <h3>适用中间件</h3>
+    <div class="checks" id="canAppliedMiddleware"></div>
+    <h3>适用数据库</h3>
+    <div class="checks" id="canAppliedDB"></div>
+  </section>
+
+  <section class="pane" id="bugPane" hidden>
+    <table>
+      <thead><tr><th style="width:50px">行号</th><th style="width:180px">BUG 号</th><th>BUG 描述信息</th><th style="width:60px"></th></tr></thead>
+      <tbody id="bugs"></tbody>
+    </table>
+    <div class="row" style="margin-top:8px"><button id="addBug">添加一行</button></div>
+  </section>
+
+  <section class="pane" id="notePane" hidden>
+    <div class="grid" style="grid-template-columns: 96px 1fr">
+      <label class="k" for="preWork">安装前准备</label><textarea id="preWork" rows="3"></textarea>
+      <label class="k" for="patchInstall">补丁安装</label><textarea id="patchInstall" rows="3"></textarea>
+      <label class="k" for="lastWork">安装后工作</label><textarea id="lastWork" rows="3"></textarea>
+      <label class="k" for="verifyWork">验证工作</label><textarea id="verifyWork" rows="3"></textarea>
+      <label class="k" for="otherWork">其他</label><textarea id="otherWork" rows="3"></textarea>
+    </div>
+  </section>
+
+  <div id="info">正在读取所选文件…</div>
+</main>
+<footer>
+  <span class="root" id="root"></span>
+  <span class="actions">
+    <button id="copyZip" hidden>复制补丁路径</button>
+    <button id="close">关闭</button>
+    <button id="export" class="primary" disabled>导出</button>
+  </span>
+</footer>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const send = (msg) => openidea.postMessage(JSON.stringify(msg));
+  const TYPES = ["BUG修复补丁", "新增功能补丁", "适应性补丁", "多语言补丁", "升级补丁", "文档补丁", "诊断补丁"];
+  const PRIORITIES = ["", "高危补丁", "安全漏洞补丁"];
+  const CHECKS = {
+    applyVersion: ["1811", "1903", "2005", "2105", "2111", "2305"],
+    canAppliedOS: ["Linux", "Windows", "AIX", "Solaris"],
+    canAppliedMiddleware: ["Weblogic", "Websphere 7.0", "Yonyou Middleware V5", "Yonyou Middleware V6"],
+    canAppliedDB: ["DB2 V9.7", "SQL Server 2008 R2", "Oracle 10", "Oracle 11"],
+  };
+  const TEXTS = ["patchName", "exportPath", "patchType", "priority", "provider", "department", "editModule",
+    "keyword", "referPatch", "relyPatch", "patchDesc", "preWork", "patchInstall", "lastWork", "verifyWork", "otherWork"];
+  let plan = null, stamp = "", nameTouched = false, lastZip = "";
+
+  for (const t of TYPES) $("patchType").add(new Option(t, t));
+  for (const p of PRIORITIES) $("priority").add(new Option(p || "（无）", p));
+  for (const [id, values] of Object.entries(CHECKS)) {
+    for (const v of values) {
+      const l = document.createElement("label");
+      const c = document.createElement("input");
+      c.type = "checkbox"; c.value = v; c.checked = true;
+      l.append(c, v);
+      $(id).appendChild(l);
+    }
+  }
+
+  function show(text, kind) { $("info").textContent = text || ""; $("info").className = kind || ""; }
+  function setBusy(b) { for (const id of ["export", "browse"]) $(id).disabled = b || (id === "export" && !plan); }
+  function defaultName() { return "patch_补丁_V1_" + ($("provider").value.trim() || "yonyou") + "_" + stamp; }
+
+  // ------------------------------------------------------------ files
+  function renderFiles() {
+    const body = $("files");
+    body.textContent = "";
+    for (const f of plan.files) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.className = "path mono" + (f.exists ? "" : " missing");
+      td.textContent = f.display + (f.exists ? "" : "（不存在）");
+      td.title = f.path;
+      const tm = document.createElement("td");
+      const input = document.createElement("input");
+      input.value = f.module;
+      input.placeholder = f.components > 1 ? f.components + " 个组件，按各自的模块" : "";
+      input.oninput = () => { f.module = input.value.trim(); f.edited = true; };
+      tm.appendChild(input);
+      tr.append(td, tm);
+      body.appendChild(tr);
+    }
+  }
+
+  // ------------------------------------------------------------ bugs
+  function addBug(num, desc) {
+    const tr = document.createElement("tr");
+    const n = document.createElement("td");
+    const a = document.createElement("td");
+    const b = document.createElement("td");
+    const x = document.createElement("td");
+    const ia = document.createElement("input"); ia.value = num || ""; ia.className = "bugNum";
+    const ib = document.createElement("input"); ib.value = desc || ""; ib.className = "bugDesc";
+    const del = document.createElement("button"); del.textContent = "删除";
+    del.onclick = () => { tr.remove(); renumber(); };
+    a.appendChild(ia); b.appendChild(ib); x.appendChild(del);
+    tr.append(n, a, b, x);
+    $("bugs").appendChild(tr);
+    renumber();
+    ia.focus();
+  }
+  function renumber() { [...$("bugs").rows].forEach((r, i) => { r.cells[0].textContent = i + 1; }); }
+  $("addBug").onclick = () => addBug();
+
+  // ------------------------------------------------------------ request
+  function request() {
+    const req = { patchId: $("patchId").value, includeSrc: $("includeSrc").checked,
+      needDeploy: $("needDeploy").checked, rebuildAppletJar: $("rebuildAppletJar").checked };
+    for (const id of TEXTS) req[id] = $(id).value.trim();
+    for (const id of Object.keys(CHECKS)) {
+      req[id] = [...$(id).querySelectorAll("input:checked")].map((c) => c.value).join(",");
+    }
+    req.bugs = [...$("bugs").rows]
+      .map((r) => ({ bugNum: r.querySelector(".bugNum").value.trim(), bugDesc: r.querySelector(".bugDesc").value.trim() }))
+      .filter((b) => b.bugNum || b.bugDesc);
+    // An unedited module lets the helper work it out per file.
+    req.files = plan.files.map((f) => ({ path: f.path, module: f.edited ? f.module : "" }));
+    return req;
+  }
+
+  function validate(req) {
+    if (!req.patchName) return "请填写补丁名称";
+    if (!req.exportPath) return "请选择导出目录";
+    if (!req.provider) return "请填写提供者";
+    if (!req.department) return "请填写提供者部门";
+    return "";
+  }
+
+  // ------------------------------------------------------------ messages
+  openidea.onMessage((raw) => {
+    let m;
+    try { m = typeof raw === "string" ? JSON.parse(raw) : raw; } catch { return; }
+    if (!m.ok) {
+      setBusy(false);
+      if (m.error === "已取消") show(m.op === "export" ? "已取消导出。" : "");
+      else show(m.error, "error");
+      return;
+    }
+    switch (m.op) {
+      case "ready": {
+        plan = m;
+        stamp = m.stamp;
+        const d = m.defaults || {};
+        $("provider").value = d.provider || "yonyou";
+        $("department").value = d.department || "";
+        $("exportPath").value = d.exportPath || "";
+        $("patchId").value = m.patchId;
+        $("patchName").value = defaultName();
+        $("editModule").value = (m.modules || []).join(",");
+        $("root").textContent = "项目：" + m.root;
+        $("root").title = m.root;
+        $("source").textContent = m.source === "commit"
+          ? `本次提交的 ${m.files.length} 个文件（删除的文件不导出）`
+          : `所选的 ${m.files.length} 个文件 / 目录`;
+        $("output").textContent = (m.outputExists ? "class 取自编译输出 " : "编译输出目录不存在，请先 Build 项目：") + m.output;
+        renderFiles();
+        setBusy(false);
+        show(m.outputExists ? "" : "还没有编译输出：Java 文件导出前请先 Build → Build Project。", m.outputExists ? "" : "warn");
+        $("patchName").focus();
+        break;
+      }
+      case "browse":
+        $("exportPath").value = m.path;
+        setBusy(false);
+        show("");
+        break;
+      case "export": {
+        setBusy(false);
+        lastZip = m.zip;
+        $("copyZip").hidden = false;
+        const lines = [`补丁已导出：${m.zip}`,
+          `${m.files} 个文件（其中 class ${m.classes} 个），模块：${(m.modules || []).join("、")}`];
+        const warnings = m.warnings || [];
+        if (warnings.length) lines.push("", "注意：", ...warnings.map((w) => "· " + w));
+        show(lines.join("\n"), warnings.length ? "warn" : "success");
+        break;
+      }
+      case "copy":
+        show($("info").textContent + "\n已复制路径。", $("info").className);
+        break;
+    }
+  });
+
+  $("provider").addEventListener("input", () => { if (!nameTouched) $("patchName").value = defaultName(); });
+  $("patchName").addEventListener("input", () => { nameTouched = true; });
+  $("browse").onclick = () => { setBusy(true); show("请选择目录…"); send({ op: "browse", path: $("exportPath").value }); };
+  $("export").onclick = () => {
+    const req = request();
+    const problem = validate(req);
+    if (problem) { show(problem, "error"); return; }
+    setBusy(true);
+    show("正在导出补丁包…");
+    send({ op: "export", request: req });
+  };
+  $("copyZip").onclick = () => send({ op: "copy", text: lastZip });
+  $("close").onclick = () => openidea.dialog && openidea.dialog.close();
+
+  for (const tab of document.querySelectorAll(".tab")) {
+    tab.onclick = () => {
+      for (const t of document.querySelectorAll(".tab")) t.classList.toggle("on", t === tab);
+      for (const p of document.querySelectorAll(".pane")) p.hidden = p.id !== tab.dataset.tab;
+    };
+  }
+
+  addBug();
+  send({ op: "ready" });
+})();
+</script>
+</body>
+</html>
