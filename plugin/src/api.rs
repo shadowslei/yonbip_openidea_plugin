@@ -217,6 +217,12 @@ mod tests {
         assert_eq!(normalize("保存é"), "保存é");
         assert_eq!(normalize("采购🙂"), "采购🙂");
         assert_eq!(normalize("é"), "é");
+        // The review's repro: ASCII last character, but `len - 3` is inside `询`.
+        assert_eq!(normalize("查询1"), "查询1");
+        assert_eq!(normalize("采购ab"), "采购ab");
+        // Unicode URL path segments.
+        assert_eq!(normalize("http://127.0.0.1:7777/nccloud/api/采购/查询1?x=1"), "采购/查询1");
+        assert_eq!(normalize("https://h/nccloud/采购/发票/保存.do#a"), "采购/发票/保存");
         // `.do` after non-ASCII text is still dropped.
         assert_eq!(normalize("/nccloud/pu/采购/查询.do"), "pu/采购/查询");
         assert_eq!(normalize("供应商.DO"), "供应商");
@@ -235,7 +241,7 @@ mod tests {
             ],
             ..Index::default()
         };
-        for q in ["查询供应商", "供应商 supplier", "uapbd/供应商", "采购🙂", "é", "pu.采购.查询"] {
+        for q in ["查询1", "query1", "查询", "查询供应商", "供应商 supplier", "uapbd/供应商", "采购🙂", "é", "pu.采购.查询"] {
             let _ = search(&index, q, 10); // must not panic
         }
         let (hits, _) = search(&index, "/nccloud/pu/采购/查询.do", 10);
