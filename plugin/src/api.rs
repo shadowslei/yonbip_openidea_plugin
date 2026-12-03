@@ -96,8 +96,12 @@ pub fn normalize(query: &str) -> String {
         parts.remove(0);
     }
     let mut joined = parts.join("/");
-    if joined.len() > 3 && joined[joined.len() - 3..].eq_ignore_ascii_case(".do") {
-        joined.truncate(joined.len() - 3);
+    // Compare bytes, not a `str` slice: a query ending in a multi-byte character
+    // (`查询供应商`) has no char boundary at `len - 3`. Once the last three bytes are
+    // the ASCII `.do`, `len - 3` is a boundary and truncating there is safe.
+    let n = joined.len();
+    if n > 3 && joined.as_bytes()[n - 3..].eq_ignore_ascii_case(b".do") {
+        joined.truncate(n - 3);
     }
     joined
 }
@@ -201,6 +205,41 @@ mod tests {
         assert_eq!(normalize("/nccloud/api/pu/invoice/save"), "pu/invoice/save");
         assert_eq!(normalize("nccloud//uapbd\\a/"), "uapbd/a");
         assert_eq!(normalize("saveSupplier"), "saveSupplier");
+    }
+
+    #[test]
+    fn normalizes_mixed_unicode_queries_without_panicking() {
+        // Endings whose last 3 bytes fall inside a multi-byte character.
+        assert_eq!(normalize("查询供应商"), "查询供应商");
+        assert_eq!(normalize("供应商query"), "供应商query");
+        assert_eq!(normalize("uapbd/供应商"), "uapbd/供应商");
+        assert_eq!(normalize("a供"), "a供");
+        assert_eq!(normalize("保存é"), "保存é");
+        assert_eq!(normalize("采购🙂"), "采购🙂");
+        assert_eq!(normalize("é"), "é");
+        // `.do` after non-ASCII text is still dropped.
+        assert_eq!(normalize("/nccloud/pu/采购/查询.do"), "pu/采购/查询");
+        assert_eq!(normalize("供应商.DO"), "供应商");
+        assert_eq!(normalize("采购.do?x=1"), "采购");
+        // Not a `.do` suffix.
+        assert_eq!(normalize("ado"), "ado");
+        assert_eq!(normalize("供应商do"), "供应商do");
+    }
+
+    #[test]
+    fn searches_mixed_unicode_queries() {
+        let index = Index {
+            apis: vec![
+                api("uapbd/supplier/query", "a.SynSupplierResource", "querySupplier"),
+                api("pu/采购/查询", "a.Cg", "query"),
+            ],
+            ..Index::default()
+        };
+        for q in ["查询供应商", "供应商 supplier", "uapbd/供应商", "采购🙂", "é", "pu.采购.查询"] {
+            let _ = search(&index, q, 10); // must not panic
+        }
+        let (hits, _) = search(&index, "/nccloud/pu/采购/查询.do", 10);
+        assert_eq!(hits.first().map(|h| h.1.class_name.as_str()), Some("a.Cg"));
     }
 
     #[test]

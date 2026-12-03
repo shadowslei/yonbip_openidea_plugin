@@ -3,3 +3,4 @@ helper/build/
 plugin/target/
 plugin/dist/
 dist/
+.DS_Store
