@@ -16,6 +16,12 @@ javac --release 8 -encoding UTF-8 -Xlint:-options -d helper/build/classes helper
 printf 'Main-Class: nccstudio.Main\n' > helper/build/manifest.txt
 jar cfm helper/build/nccstudio-helper.jar helper/build/manifest.txt -C helper/build/classes .
 java -jar helper/build/nccstudio-helper.jar version
+mkdir -p helper/build/test
+javac --release 8 -encoding UTF-8 -Xlint:-options -cp helper/build/classes -d helper/build/test helper/test/nccstudio/*.java
+java -cp helper/build/classes:helper/build/test nccstudio.ClasspathTest
+java -cp helper/build/classes:helper/build/test nccstudio.PatchTest
+java -cp helper/build/classes:helper/build/test nccstudio.SourceEncodingsTest
+java -cp helper/build/classes:helper/build/test nccstudio.GbkConverterTest
 
 echo "==> plugin"
 cd plugin

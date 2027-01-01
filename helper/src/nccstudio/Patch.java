@@ -35,8 +35,10 @@ import java.util.zip.ZipOutputStream;
  * installpatch.xml  packmetadata.xml  readme.txt
  * </pre>
  *
- * Classes come from the project's compiler output (`.classpath` output, `out/classes`),
- * with their inner classes; a class older than its source is reported, not refused.
+ * Classes come from whichever compiler output built them last ({@link ClassOutputs}), with
+ * their inner classes. Sources without a class and classes the Home's JDK can't load stop the
+ * export. So does a class older than its source when the request says `allowStale: false`
+ * (the caller then asks the user); otherwise it is only reported.
  */
 final class Patch {
     private static final Pattern SRC = Pattern.compile("(?:^|/)src/(public|private|client)/(.+)$");
@@ -44,12 +46,18 @@ final class Patch {
     private static final Pattern BAD_NAME = Pattern.compile("\\.\\.|[/\\\\:*?\"<>|]");
     private static final Pattern OUTPUT = Pattern.compile("kind=\"output\"\\s+path=\"([^\"]+)\"");
 
+    /** Starts the refusal the plugin answers by asking the user. */
+    static final String STALE = "以下文件的 class 比源码旧";
+    private static final int LIST_LIMIT = 20;
+    private static final int PLAN_LIMIT = 300;
+
     private Patch() {}
 
     // ---------------------------------------------------------------- plan
 
     /** What the dialog shows first: each selected path with its component and module name. */
-    static Json plan(File project, List<String> paths) {
+    static Json plan(Home home, File project, Map<String, Object> req) throws IOException {
+        List<String> paths = Main.paths(req);
         List<Json> rows = new ArrayList<Json>();
         Set<String> names = new LinkedHashSet<String>();
         for (String p : paths) {
@@ -65,11 +73,121 @@ final class Patch {
                     .put("display", f.equals(project) ? "（整个项目）" : HomeCopy.relative(project, f)).put("module", module)
                     .put("components", inside.size()).put("exists", f.exists()));
         }
-        File out = outputDir(project);
+        ClassOutputs outputs = new ClassOutputs(project, strings(req, "outputs"));
+        List<String> dirs = new ArrayList<String>();
+        for (File d : outputs.dirs) {
+            dirs.add(HomeCopy.relative(project, d));
+        }
+        Json classes = classes(home, project, paths, outputs);
         return Json.obj().put("ok", true).put("files", rows).put("modules", Json.arr(new ArrayList<String>(names)))
-                .put("output", ProjectFiles.slashes(out.getPath())).put("outputExists", out.isDirectory())
+                .put("outputs", Json.arr(dirs)).put("classes", classes)
                 .put("patchId", UUID.randomUUID().toString())
                 .put("stamp", new SimpleDateFormat("yyyyMMdd_HHmmss").format(new Date()));
+    }
+
+    /**
+     * Where the class of each selected Java file would come from: `rows` (those with a
+     * problem first) of source, from, time and state (ok, stale, missing, version), and counts.
+     */
+    private static Json classes(Home home, File project, List<String> paths, ClassOutputs outputs) throws IOException {
+        Set<File> sources = new LinkedHashSet<File>();
+        for (String p : paths) {
+            javaFiles(new File(p).getAbsoluteFile(), sources);
+        }
+        int jdk = home == null ? 0 : home.bundledJdkMajor();
+        SimpleDateFormat time = new SimpleDateFormat("yyyy-MM-dd HH:mm");
+        List<Json> bad = new ArrayList<Json>();
+        List<Json> good = new ArrayList<Json>();
+        int stale = 0;
+        int missing = 0;
+        int version = 0;
+        for (File f : sources) {
+            String path = javaPath(f, project);
+            if (path == null) {
+                continue;
+            }
+            Json row = Json.obj().put("source", HomeCopy.relative(project, f));
+            ClassOutputs.Found found = outputs.find(path);
+            if (found == null) {
+                missing++;
+                bad.add(row.put("state", "missing"));
+                continue;
+            }
+            row.put("from", HomeCopy.relative(project, found.dir)).put("time", time.format(new Date(found.main.lastModified())));
+            if (jdk > 0 && found.javaVersion() > jdk) {
+                version++;
+                bad.add(row.put("state", "version"));
+            } else if (found.stale(f)) {
+                stale++;
+                bad.add(row.put("state", "stale"));
+            } else {
+                good.add(row.put("state", "ok"));
+            }
+        }
+        int total = bad.size() + good.size();
+        bad.addAll(good);
+        return Json.obj().put("total", total).put("stale", stale).put("missing", missing).put("version", version)
+                .put("rows", bad.size() > PLAN_LIMIT ? new ArrayList<Json>(bad.subList(0, PLAN_LIMIT)) : bad);
+    }
+
+    private static void javaFiles(File f, Set<File> out) {
+        if (f.isDirectory()) {
+            if (skippedFolder(f)) {
+                return;
+            }
+            File[] children = f.listFiles();
+            if (children != null) {
+                Arrays.sort(children);
+                for (File c : children) {
+                    javaFiles(c, out);
+                }
+            }
+        } else if (f.isFile() && f.getName().endsWith(".java") && !skippedFile(f)) {
+            out.add(f);
+        }
+    }
+
+    private static boolean skippedFolder(File f) {
+        return f.getName().startsWith(".") || Modules.SKIP.contains(f.getName());
+    }
+
+    private static boolean skippedFile(File f) {
+        String n = f.getName();
+        String lower = ProjectFiles.slashes(f.getAbsolutePath()).toLowerCase();
+        return n.startsWith(".") || n.equals("component.xml") || n.endsWith(".iml") || lower.contains("/.idea/")
+                || lower.contains("/.svn/") || lower.contains("/.git/");
+    }
+
+    /** `a/b/C` for a source that is exported compiled, or null for one copied as it is. */
+    private static String javaPath(File f, File project) {
+        File root = Modules.enclosing(f, project);
+        root = root == null ? project : root;
+        String rel = HomeCopy.relative(root, f);
+        boolean hr = new File(root, "pom.xml").isFile();
+        Matcher m = (hr ? HR_SRC : SRC).matcher(rel);
+        String path = m.find() ? m.group(hr ? 1 : 2) : hr ? rel : null;
+        return path == null || path.startsWith("yyconfig/") ? null : path.substring(0, path.length() - ".java".length());
+    }
+
+    private static List<String> strings(Map<String, Object> req, String key) {
+        List<String> out = new ArrayList<String>();
+        if (req.get(key) instanceof List) {
+            for (Object o : (List<?>) req.get(key)) {
+                out.add(String.valueOf(o));
+            }
+        }
+        return out;
+    }
+
+    private static String listed(List<String> files) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < Math.min(files.size(), LIST_LIMIT); i++) {
+            sb.append("\n· ").append(files.get(i));
+        }
+        if (files.size() > LIST_LIMIT) {
+            sb.append("\n……共 ").append(files.size()).append(" 个");
+        }
+        return sb.toString();
     }
 
     /** The module.xml name of the component around `f`; its top folder's name without one. */
@@ -144,7 +262,8 @@ final class Patch {
 
         File temp = java.nio.file.Files.createTempDirectory("nccstudio-patch").toFile();
         try {
-            Export ex = new Export(home, project, temp, Boolean.TRUE.equals(req.get("includeSrc")));
+            Export ex = new Export(home, project, temp, Boolean.TRUE.equals(req.get("includeSrc")),
+                    new ClassOutputs(project, strings(req, "outputs")));
             for (Object o : files) {
                 if (!(o instanceof Map)) {
                     continue;
@@ -159,6 +278,7 @@ final class Patch {
                 // "" = each file to the component around it; a name = the user's choice for the whole entry.
                 ex.add(f, module.isEmpty() ? null : module);
             }
+            ex.check(Boolean.FALSE.equals(req.get("allowStale")));
             if (ex.count == 0) {
                 throw new Main.UserError("所选文件里没有可以导出的内容");
             }
@@ -187,7 +307,12 @@ final class Patch {
         final File project;
         final File temp;
         final File replacement;
-        final File output;
+        final ClassOutputs outputs;
+        /** The Home's own JDK, 0 when unknown. */
+        final int jdk;
+        final List<String> missing = new ArrayList<String>();
+        final List<String> tooNew = new ArrayList<String>();
+        final List<String> stale = new ArrayList<String>();
         final boolean includeSrc;
         final boolean nccHome;
         final List<String> classes = new ArrayList<String>();
@@ -197,19 +322,20 @@ final class Patch {
         final Set<String> done = new java.util.HashSet<String>();
         int count;
 
-        Export(Home home, File project, File temp, boolean includeSrc) {
+        Export(Home home, File project, File temp, boolean includeSrc, ClassOutputs outputs) {
             this.home = home;
             this.project = project;
             this.temp = temp;
             this.replacement = new File(temp, "replacement");
-            this.output = outputDir(project);
+            this.outputs = outputs;
+            this.jdk = home == null ? 0 : home.bundledJdkMajor();
             this.includeSrc = includeSrc;
             this.nccHome = home == null || home.file("hotwebs/nccloud").isDirectory();
         }
 
         void add(File f, String module) throws IOException {
             if (f.isDirectory()) {
-                if (f.getName().startsWith(".") || Modules.SKIP.contains(f.getName())) {
+                if (skippedFolder(f)) {
                     return;
                 }
                 File[] children = f.listFiles();
@@ -221,10 +347,7 @@ final class Patch {
                 }
                 return;
             }
-            String n = f.getName();
-            String lower = ProjectFiles.slashes(f.getAbsolutePath()).toLowerCase();
-            if (n.startsWith(".") || n.equals("component.xml") || n.endsWith(".iml") || lower.contains("/.idea/")
-                    || lower.contains("/.svn/") || lower.contains("/.git/")) {
+            if (skippedFile(f)) {
                 return;
             }
             if (!done.add(f.getAbsolutePath())) {
@@ -309,30 +432,42 @@ final class Patch {
 
         /** `a/b/C.java` → the compiled `a/b/C.class` and `C$*.class` under `base`. */
         private void classes(String javaPath, String base, File source) throws IOException {
-            String classPath = javaPath.substring(0, javaPath.length() - ".java".length());
-            File cls = new File(output, classPath + ".class");
-            File dir = cls.getParentFile();
-            String simple = cls.getName().substring(0, cls.getName().length() - ".class".length());
-            File[] siblings = dir.listFiles();
-            boolean found = false;
-            if (siblings != null) {
-                Arrays.sort(siblings);
-                for (File c : siblings) {
-                    String n = c.getName();
-                    if (n.equals(simple + ".class") || (n.startsWith(simple + "$") && n.endsWith(".class"))) {
-                        found = true;
-                        String relClass = HomeCopy.relative(output, c);
-                        put(c, base + "/" + relClass);
-                        classes.add(relClass.substring(0, relClass.length() - ".class".length()).replace('/', '.'));
-                    }
+            ClassOutputs.Found found = outputs.find(javaPath.substring(0, javaPath.length() - ".java".length()));
+            String name = HomeCopy.relative(project, source);
+            if (found == null) {
+                missing.add(name);
+                return;
+            }
+            String from = HomeCopy.relative(project, found.dir);
+            int version = found.javaVersion();
+            if (jdk > 0 && version > jdk) {
+                tooNew.add(name + "（Java " + version + "，" + from + "）");
+            } else if (found.stale(source)) {
+                stale.add(name + "（" + from + "，" + new SimpleDateFormat("yyyy-MM-dd HH:mm").format(new Date(found.main.lastModified())) + "）");
+            }
+            for (File c : found.files) {
+                String relClass = HomeCopy.relative(found.dir, c);
+                put(c, base + "/" + relClass);
+                classes.add(relClass.substring(0, relClass.length() - ".class".length()).replace('/', '.'));
+            }
+        }
+
+        /** Refuses what must not be in a patch, all of it at once. */
+        void check(boolean refuseStale) {
+            if (!missing.isEmpty()) {
+                throw new Main.UserError("以下文件没有编译后的 class，请先编译项目（Build › Build Project）再导出：" + listed(missing));
+            }
+            if (!tooNew.isEmpty()) {
+                throw new Main.UserError("以下 class 的 Java 版本高于 Home 的 JDK " + jdk
+                        + "，中间件加载不了。请用 JDK " + jdk + " 重新编译再导出：" + listed(tooNew));
+            }
+            if (!stale.isEmpty()) {
+                if (refuseStale) {
+                    throw new Main.UserError(STALE + "，可能没有重新编译：" + listed(stale));
                 }
-            }
-            if (!found) {
-                throw new Main.UserError("没有找到 " + HomeCopy.relative(project, source) + " 编译后的 class（"
-                        + HomeCopy.relative(project, cls) + "）。请先编译项目（Build › Build Project）再导出。");
-            }
-            if (cls.lastModified() + 1000 < source.lastModified()) {
-                warnings.add("class 比源码旧，可能没有重新编译：" + HomeCopy.relative(project, source));
+                for (String f : stale) {
+                    warnings.add("class 比源码旧，可能没有重新编译：" + f);
+                }
             }
         }
 

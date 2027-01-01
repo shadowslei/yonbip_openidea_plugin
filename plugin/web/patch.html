@@ -52,6 +52,9 @@
   th { font-weight: 600; color: var(--openidea-fg-muted, #999); font-size: 12px; }
   td.path { word-break: break-all; }
   td.missing { color: var(--openidea-danger, #e55); }
+  td.stale { color: var(--openidea-warning, #c90); }
+  summary { cursor: pointer; }
+  #classBox .files th { position: sticky; top: 0; background: var(--openidea-bg, Canvas); }
   .files { max-height: 170px; overflow: auto; border: 1px solid var(--openidea-border, #555); border-radius: 4px; }
   .files td input { padding: 1px 6px; }
   .muted { color: var(--openidea-fg-muted, #999); font-size: 12px; }
@@ -87,6 +90,15 @@
       </table>
     </div>
     <div class="muted" id="output" style="margin:4px 0 10px"></div>
+    <details id="classBox" hidden style="margin:-4px 0 10px">
+      <summary id="classSummary"></summary>
+      <div class="files" style="margin-top:6px">
+        <table>
+          <thead><tr><th>Java 文件</th><th style="width:170px">class 来自</th><th style="width:130px">编译时间</th><th style="width:110px">状态</th></tr></thead>
+          <tbody id="classes"></tbody>
+        </table>
+      </div>
+    </details>
 
     <div class="grid">
       <label class="k req" for="patchName">补丁名称</label>
@@ -214,6 +226,44 @@
     }
   }
 
+  // ------------------------------------------------------------ classes
+  const STATES = { ok: "最新", stale: "比源码旧", missing: "没有编译", version: "Java 版本过高" };
+  /** Shows where each class comes from; returns the problems in one line, or "". */
+  function renderClasses(c) {
+    $("classBox").hidden = !c || !c.total;
+    if (!c || !c.total) return "";
+    const problems = [[c.missing, "个没有编译"], [c.version, "个 Java 版本过高"], [c.stale, "个比源码旧"]]
+      .filter(([n]) => n).map(([n, t]) => `${n} ${t}`).join("，");
+    $("classSummary").textContent = `${c.total} 个 Java 文件的 class：` + (problems || "都是最新的");
+    $("classBox").open = !!problems;
+    const body = $("classes");
+    body.textContent = "";
+    const cell = (tr, text, cls) => {
+      const td = document.createElement("td");
+      td.textContent = text || "—";
+      if (cls) td.className = cls;
+      tr.appendChild(td);
+    };
+    for (const r of c.rows) {
+      const tr = document.createElement("tr");
+      cell(tr, r.source, "path mono");
+      cell(tr, r.from, "path mono");
+      cell(tr, r.time);
+      cell(tr, STATES[r.state], r.state === "ok" ? "" : r.state === "stale" ? "stale" : "missing");
+      body.appendChild(tr);
+    }
+    if (c.rows.length < c.total) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 4; td.className = "muted";
+      td.textContent = `其余 ${c.total - c.rows.length} 个未列出`;
+      tr.appendChild(td);
+      body.appendChild(tr);
+    }
+    if (!problems) return "";
+    return problems + (c.missing || c.version ? "，这样不能导出。" : "，导出时会再次确认。") + "请先编译：Build → Build Project，然后重新打开本窗口。";
+  }
+
   // ------------------------------------------------------------ bugs
   function addBug(num, desc) {
     const tr = document.createElement("tr");
@@ -284,10 +334,14 @@
         $("source").textContent = m.source === "commit"
           ? `本次提交的 ${m.files.length} 个文件（删除的文件不导出）`
           : `所选的 ${m.files.length} 个文件 / 目录`;
-        $("output").textContent = (m.outputExists ? "class 取自编译输出 " : "编译输出目录不存在，请先 Build 项目：") + m.output;
+        const outputs = m.outputs || [];
+        $("output").textContent = outputs.length
+          ? "编译输出目录：" + outputs.join("、") + "（每个类取最近编译的那一份）"
+          : "还没有编译输出目录";
         renderFiles();
+        const problem = renderClasses(m.classes);
         setBusy(false);
-        show(m.outputExists ? "" : "还没有编译输出：Java 文件导出前请先 Build → Build Project。", m.outputExists ? "" : "warn");
+        show(problem, problem ? "warn" : "");
         $("patchName").focus();
         break;
       }

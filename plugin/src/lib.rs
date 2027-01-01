@@ -9,6 +9,7 @@
 //! scan the Home and write those files into the project.
 
 pub mod api;
+pub mod libraries;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -245,10 +246,15 @@ pub fn api_find_args(root: &str, home: &str, query: &str, refresh: bool) -> Vec<
     args
 }
 
+/// A file of the project at `root` in the plugin's private directory.
+fn private_file(name: &str, root: &str, extension: &str) -> Result<String, Error> {
+    let dir = host::fs::plugin_dir()?;
+    Ok(format!("{}/{name}-{:016x}.{extension}", dir.trim_end_matches(['/', '\\']), fnv1a(root.as_bytes())))
+}
+
 /// Where the helper writes the project's API index for the search tab.
 pub fn api_index_path(root: &str) -> Result<String, Error> {
-    let dir = host::fs::plugin_dir()?;
-    Ok(format!("{}/api-index-{:016x}.tsv", dir.trim_end_matches(['/', '\\']), fnv1a(root.as_bytes())))
+    private_file("api-index", root, "tsv")
 }
 
 thread_local! {
@@ -416,6 +422,13 @@ pub fn sync_summary(v: &Value) -> String {
     if let Some(n) = v.get("libraries").and_then(Value::as_u64) {
         let sources = v.get("sources").and_then(Value::as_array).map_or(0, Vec::len);
         lines.push(format!("已更新 .classpath：{sources} 个源码目录，{n} 个 Home 类库。"));
+        if let Some(groups) = v.get("projectLibraries").and_then(Value::as_u64) {
+            lines.push(format!(
+                "已写入 Project Structure › Libraries：{groups} 组（名称以「{}」开头），手工添加的库不变。",
+                libraries::PREFIX.trim_end()
+            ));
+        }
+        lines.extend(encoding_notes(&v["encodings"]));
         if let Some(backup) = v.get("backup").and_then(Value::as_str) {
             lines.push(format!("原 .classpath 已备份为 {backup}。"));
         }
@@ -433,6 +446,69 @@ pub fn sync_summary(v: &Value) -> String {
         }
     }
     lines.join("\n")
+}
+
+/// What a sync did to the project's settings file.
+struct SettingsWritten {
+    libraries: usize,
+    encoding_set: bool,
+    /// The project's encoding is GBK now.
+    gbk: bool,
+}
+
+/// The question before converting the UTF-8 files of a GBK project, `None` without any.
+fn gbk_question(encodings: &Value) -> Option<String> {
+    const SHOWN: usize = 8;
+    let files: Vec<&str> = encodings["others"].as_array()?.iter().filter_map(Value::as_str).collect();
+    if files.is_empty() {
+        return None;
+    }
+    let mut text = format!("项目编码是 GBK，但有 {} 个 Java 文件是 UTF-8，OpenIDEA 编译时会报错。要转换成 GBK 吗？\n", files.len());
+    files.iter().take(SHOWN).for_each(|f| text.push_str(&format!("\n· {f}")));
+    if files.len() > SHOWN {
+        text.push_str(&format!("\n……共 {} 个", files.len()));
+    }
+    let n = |key: &str| encodings[key].as_u64().unwrap_or(0);
+    if n("escapedFiles") > 0 {
+        text.push_str(&format!(
+            "\n\n其中 {} 个文件有 GBK 没有的字（{} 个），会写成 \\u0e01 这样的 Unicode 转义，编译结果不变。",
+            n("escapedFiles"),
+            n("escapedChars")
+        ));
+    }
+    text.push_str("\n\n原文件会先备份。请先保存编辑器里打开的文件。转换后的文件会出现在 Git 改动里。");
+    Some(text)
+}
+
+/// What a sync says about the sources' encodings: the setting it made, and the files that the
+/// build, which reads the whole project in one encoding, can't read.
+fn encoding_notes(v: &Value) -> Vec<String> {
+    const SHOWN: usize = 10;
+    let mut lines = Vec::new();
+    if v["set"] == true {
+        lines.push("源码以 GBK 为主，已把项目编码设为 GBK（Settings › File Encodings），编译也用它。".to_owned());
+    }
+    if let Some(n) = v["converted"].as_u64() {
+        let backup = v["backup"].as_str().unwrap_or_default();
+        lines.push(format!("已把 {n} 个 UTF-8 文件转换成 GBK，原文件备份在 {backup}。请重新编译项目。"));
+        return lines;
+    }
+    if let Some(e) = v["convertError"].as_str() {
+        lines.push(format!("没有转换成 GBK：{e}"));
+    }
+    let others: Vec<&str> = v["others"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if !others.is_empty() {
+        let (main, other) = if v["main"] == "gbk" { ("GBK", "UTF-8") } else { ("UTF-8", "GBK") };
+        lines.push(format!(
+            "注意：源码以 {main} 为主，但有 {} 个文件是 {other}，OpenIDEA 编译时会报 unmappable character，请转成 {main}：",
+            others.len()
+        ));
+        lines.extend(others.iter().take(SHOWN).map(|f| format!("· {f}")));
+        if others.len() > SHOWN {
+            lines.push(format!("……共 {} 个", others.len()));
+        }
+    }
+    lines
 }
 
 /// The text shown after copying files to the Home.
@@ -471,6 +547,18 @@ fn patch_pending_key(root: &str) -> String {
     format!("patch-pending:{root}")
 }
 
+/// How the helper's refusal of classes older than their sources starts (`Patch.STALE`).
+const STALE_CLASSES: &str = "以下文件的 class 比源码旧";
+
+/// The class folders named in the project's settings file, which the helper can't parse.
+fn class_outputs(project: &Project, root: &str) -> Result<Vec<String>, Error> {
+    match project.read_bytes(libraries::SETTINGS_FILE) {
+        Ok(bytes) => Ok(libraries::class_outputs(&String::from_utf8_lossy(&bytes), root)),
+        Err(Error::NotFound(_)) => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Provider, department and export folder of the last patch.
 const PATCH_DEFAULTS: &str = "patch-defaults";
 
@@ -502,12 +590,80 @@ impl Studio {
             host::reveal_view(HOME_DIALOG)?;
             return Ok(Some("请先在「Home配置」里选择 Home 目录。".into()));
         };
-        let value = run_helper(&project, &sync_args(&root, &config, parts))?;
+        let value = self.run_sync(&project, &root, &config, parts)?;
         let mut text = sync_summary(&value);
         if parts.classpath {
             text.push_str(&self.index_note(&project, &root, &config));
         }
         Ok(Some(text))
+    }
+
+    /// The helper's sync, then the Home's libraries in Project Structure › Libraries.
+    fn run_sync(&self, project: &Project, root: &str, config: &HomeConfig, parts: SyncParts) -> Result<Value, Error> {
+        let mut args = sync_args(root, config, parts);
+        if !parts.classpath {
+            return run_helper(project, &args);
+        }
+        // Scanning a large Home can pass the 5 s command budget; a task allows 60 s.
+        let task = host::begin_task("更新 Home 类库", false);
+        let listing = private_file("home-libraries", root, "json")?;
+        args.extend(["--libraries-out".into(), listing.clone()]);
+        let mut value = run_helper(project, &args)?;
+        let gbk = value["encodings"]["main"] == "gbk";
+        let written = self.write_project_settings(project, root, &listing, gbk)?;
+        value["projectLibraries"] = json!(written.libraries);
+        value["encodings"]["set"] = json!(written.encoding_set);
+        drop(task);
+        if gbk && written.gbk {
+            self.offer_gbk(project, root, &mut value["encodings"]);
+        }
+        Ok(value)
+    }
+
+    /// Puts the libraries the helper listed into the project's settings file, which OpenIDEA
+    /// watches: the Libraries page and the Java analyzer follow without a reopen. With `gbk`
+    /// (most sources are), also the project's encoding when it has none.
+    fn write_project_settings(&self, project: &Project, root: &str, listing: &str, gbk: bool) -> Result<SettingsWritten, Error> {
+        let libs = libraries::parse_listing(&host::fs::read_file(listing)?).map_err(Error::Failed)?;
+        // The file on disk, which the helper compares with, not unsaved editor text.
+        let (old, expect) = match project.read_bytes(libraries::SETTINGS_FILE) {
+            Ok(bytes) => {
+                let expect = format!("{:016x}", fnv1a(&bytes));
+                let text = String::from_utf8(bytes)
+                    .map_err(|_| Error::Failed(format!("项目设置 {} 不是 UTF-8，没有写入 Libraries", libraries::SETTINGS_FILE)))?;
+                (text, expect)
+            }
+            Err(Error::NotFound(_)) => (String::new(), "absent".to_owned()),
+            Err(e) => return Err(e),
+        };
+        let encoded = if gbk { libraries::with_encoding(&old, "gbk").map_err(Error::Failed)? } else { old.clone() };
+        let new = libraries::merge(&encoded, &libs).map_err(Error::Failed)?;
+        if new != old {
+            let from = private_file("settings", root, "toml")?;
+            host::fs::write_file(&from, &new)?;
+            let args = ["write-settings", "--project", root, "--from", &from, "--expect", &expect];
+            run_helper(project, &args.map(str::to_owned))?;
+        }
+        Ok(SettingsWritten { libraries: libs.len(), encoding_set: encoded != old, gbk: libraries::is_gbk(&new) })
+    }
+
+    /// Asks whether to convert a GBK project's UTF-8 sources, which its build can't read, and
+    /// does it. What happened goes into `encodings`; the sync itself is done either way.
+    fn offer_gbk(&self, project: &Project, root: &str, encodings: &mut Value) {
+        let Some(question) = gbk_question(encodings) else { return };
+        if !host::confirm("转换成 GBK", &question).unwrap_or(false) {
+            return;
+        }
+        let _task = host::begin_task("转换源码编码", false);
+        let args = ["convert-gbk".to_owned(), "--project".into(), root.to_owned()];
+        let stdin = json!({ "files": encodings["others"] }).to_string();
+        match run_helper_with(project, &args, Some(&stdin)) {
+            Ok(v) => {
+                encodings["converted"] = v["converted"].clone();
+                encodings["backup"] = v["backup"].clone();
+            }
+            Err(e) => encodings["convertError"] = json!(error_text(&e)),
+        }
     }
 
     /// Writes the search tab's index (helper `api-export`).
@@ -600,7 +756,7 @@ impl Studio {
                     let mut message = "Home 配置已保存。".to_owned();
                     if msg.get("sync").and_then(Value::as_bool) == Some(true) {
                         let parts = SyncParts { classpath: true, run_config: true };
-                        let v = run_helper(&project, &sync_args(&root, &config, parts))?;
+                        let v = self.run_sync(&project, &root, &config, parts)?;
                         message = format!("{message}\n{}{}", sync_summary(&v), self.index_note(&project, &root, &config));
                     }
                     Ok(json!({ "message": message, "config": config, "info": info }))
@@ -690,8 +846,11 @@ impl Studio {
                     let pending = host::storage::get(&patch_pending_key(&root))?
                         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
                         .unwrap_or_else(|| json!({ "paths": [root.clone()], "source": "selection" }));
-                    let stdin = json!({ "paths": pending["paths"] }).to_string();
-                    let args = ["patch-plan".to_owned(), "--project".into(), root.clone()];
+                    let stdin = json!({ "paths": pending["paths"], "outputs": class_outputs(&project, &root)? }).to_string();
+                    let mut args = vec!["patch-plan".to_owned(), "--project".into(), root.clone()];
+                    if let Some(config) = HomeConfig::load(&root) {
+                        args.extend(["--home".into(), config.home]);
+                    }
                     let mut plan = run_helper_with(&project, &args, Some(&stdin))?;
                     plan["root"] = json!(root);
                     plan["source"] = pending["source"].clone();
@@ -721,16 +880,23 @@ impl Studio {
                         args.extend(["--home".into(), config.home]);
                     }
                     let _task = host::begin_task("导出补丁包", false);
-                    match run_helper_with(&project, &args, Some(&req.to_string())) {
-                        Err(Error::Failed(m)) if m.starts_with("已经有同名补丁") => {
-                            let body = m.replace("请改补丁名称。", "要覆盖它吗？");
-                            if !host::confirm("覆盖补丁", &body)? {
-                                return Err(Error::Cancelled);
+                    req["outputs"] = json!(class_outputs(&project, &root)?);
+                    req["allowStale"] = json!(false);
+                    // Each question is asked at most once: its answer goes into the next request.
+                    loop {
+                        let (key, title, body) = match run_helper_with(&project, &args, Some(&req.to_string())) {
+                            Err(Error::Failed(m)) if m.starts_with("已经有同名补丁") && req["overwrite"] != true => {
+                                ("overwrite", "覆盖补丁", m.replace("请改补丁名称。", "要覆盖它吗？"))
                             }
-                            req["overwrite"] = json!(true);
-                            run_helper_with(&project, &args, Some(&req.to_string()))
+                            Err(Error::Failed(m)) if m.starts_with(STALE_CLASSES) && req["allowStale"] != true => {
+                                ("allowStale", "class 比源码旧", format!("{m}\n\n建议取消并先编译（Build › Build Project）。仍要用这些旧 class 导出吗？"))
+                            }
+                            other => break other,
+                        };
+                        if !host::confirm(title, &body)? {
+                            return Err(Error::Cancelled);
                         }
-                        other => other,
+                        req[key] = json!(true);
                     }
                 }
                 "copy" => {
@@ -966,14 +1132,111 @@ mod tests {
         host.set_project_root(Some("/p"));
         cfg("/h").save("/p").unwrap();
         host.on_process("java", |_, _| ok("{\"ok\":true,\"libraries\":7229,\"sources\":[\"c/src/public\"]}"));
+        let listing = private_file("home-libraries", "/p", "json").unwrap();
+        host::fs::write_file(&listing, r#"{"libraries":[{"name":"Ant_Library","classes":["/h/a.jar"],"sources":[]}]}"#).unwrap();
         let text = Studio.run_command("update-classpath", &host.invocation(), None).unwrap().unwrap();
-        assert!(text.contains("7229"), "{text}");
+        assert!(text.contains("7229") && text.contains("Libraries：1 组"), "{text}");
         let run = &host.process_runs()[0];
         assert_eq!(run.program, "java");
         assert_eq!(run.cwd.as_deref(), Some("/p"));
         assert!(run.args[2].ends_with(".jar"), "{:?}", run.args);
         assert_eq!(&run.args[3..6], ["sync", "--home", "/h"]);
         assert!(run.args.contains(&"--no-runconfig".to_owned()));
+    }
+
+    #[test]
+    fn a_sync_writes_the_libraries_only_when_they_changed() {
+        let host = MockHost::install().with_capabilities(CAPS);
+        host.set_project_root(Some("/p"));
+        cfg("/h").save("/p").unwrap();
+        host.on_process("java", |_, _| ok("{\"ok\":true,\"libraries\":1,\"sources\":[]}"));
+        let listing = private_file("home-libraries", "/p", "json").unwrap();
+        host::fs::write_file(&listing, r#"{"libraries":[{"name":"Ant_Library","classes":["/h/a.jar"],"sources":[]}]}"#).unwrap();
+        let old = "[languages.java]\njdk = \"/jdk8\"\n";
+        host.add_file_bytes(".openidea/settings.toml", old.as_bytes());
+        let writes = |host: &MockHost| -> Vec<Vec<String>> {
+            host.process_runs().iter().map(|r| r.args[3..].to_vec()).filter(|a| a[0] == "write-settings").collect()
+        };
+        Studio.run_command("update-classpath", &host.invocation(), None).unwrap();
+        let from = private_file("settings", "/p", "toml").unwrap();
+        let hash = format!("{:016x}", fnv1a(old.as_bytes()));
+        assert_eq!(writes(&host), [["write-settings", "--project", "/p", "--from", &from, "--expect", &hash]]);
+        let new = host::fs::read_file(&from).unwrap();
+        assert!(new.starts_with(old) && new.contains("/h/a.jar"), "{new}");
+
+        // Already in the file: nothing is written. The run configuration alone never touches it.
+        host.add_file_bytes(".openidea/settings.toml", new.as_bytes());
+        Studio.run_command("update-classpath", &host.invocation(), None).unwrap();
+        Studio.run_command("server-config", &host.invocation(), None).unwrap();
+        assert_eq!(writes(&host).len(), 1);
+
+        // A broken file is reported and left alone.
+        host.add_file_bytes(".openidea/settings.toml", b"[oops\n");
+        let e = Studio.run_command("update-classpath", &host.invocation(), None).unwrap_err();
+        assert!(error_text(&e).contains("settings.toml"), "{e}");
+        assert_eq!(writes(&host).len(), 1);
+    }
+
+    #[test]
+    fn a_sync_sets_gbk_and_lists_the_files_in_another_encoding() {
+        let host = MockHost::install().with_capabilities(CAPS);
+        host.set_project_root(Some("/p"));
+        cfg("/h").save("/p").unwrap();
+        host.on_process("java", |_, _| {
+            ok("{\"ok\":true,\"libraries\":1,\"sources\":[],\"encodings\":{\"gbk\":5,\"utf8\":1,\"main\":\"gbk\",\"others\":[\"so/A.java\"]}}")
+        });
+        let listing = private_file("home-libraries", "/p", "json").unwrap();
+        host::fs::write_file(&listing, r#"{"libraries":[]}"#).unwrap();
+        host.answer_next_prompt(None);
+        let text = Studio.run_command("update-classpath", &host.invocation(), None).unwrap().unwrap();
+        assert!(text.contains("设为 GBK") && text.contains("1 个文件是 UTF-8") && text.contains("· so/A.java"), "{text}");
+        let new = host::fs::read_file(&private_file("settings", "/p", "toml").unwrap()).unwrap();
+        assert_eq!(new, "[editor.encodings]\nproject = \"gbk\"\n");
+        // Set once; a choice of the user's stays.
+        host.add_file_bytes(".openidea/settings.toml", b"[editor.encodings]\nproject = \"utf-8\"\n");
+        let text = Studio.run_command("update-classpath", &host.invocation(), None).unwrap().unwrap();
+        assert!(!text.contains("设为 GBK"), "{text}");
+        let writes = host.process_runs().iter().filter(|r| r.args[3] == "write-settings").count();
+        assert_eq!(writes, 1);
+        // Declined, or the project isn't GBK (never asked): no source is touched.
+        assert!(!host.process_runs().iter().any(|r| r.args[3] == "convert-gbk"));
+        // Nothing to say about sources in one encoding.
+        assert!(encoding_notes(&json!({ "gbk": 5, "utf8": 0, "main": "gbk", "others": [] })).is_empty());
+        assert!(encoding_notes(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn a_sync_converts_utf8_files_once_the_user_agrees() {
+        let host = MockHost::install().with_capabilities(CAPS);
+        host.set_project_root(Some("/p"));
+        cfg("/h").save("/p").unwrap();
+        let listing = private_file("home-libraries", "/p", "json").unwrap();
+        host::fs::write_file(&listing, r#"{"libraries":[]}"#).unwrap();
+        host.add_file_bytes(".openidea/settings.toml", b"[editor.encodings]\nproject = \"GBK\"\n");
+        let sync = r#"{"ok":true,"libraries":1,"sources":[],"encodings":{"gbk":5,"utf8":2,"main":"gbk","others":["so/A.java","so/B.java"],"escapedFiles":1,"escapedChars":44}}"#;
+        host.on_process("java", move |args, stdin| {
+            if args[3] != "convert-gbk" {
+                return ok(sync);
+            }
+            assert_eq!(stdin, Some(r#"{"files":["so/A.java","so/B.java"]}"#));
+            ok(r#"{"ok":true,"converted":2,"backup":"/p/.openidea/encoding-backup/x"}"#)
+        });
+        host.answer_next_prompt(Some(&[]));
+        let text = Studio.run_command("update-classpath", &host.invocation(), None).unwrap().unwrap();
+        assert!(text.contains("2 个 UTF-8 文件转换成 GBK") && text.contains("encoding-backup/x"), "{text}");
+        assert!(!text.contains("unmappable"), "{text}");
+
+        // A failure is told, the sync still counts.
+        host.on_process("java", move |args, _| {
+            if args[3] == "convert-gbk" { ok(r#"{"ok":false,"error":"已恢复所有文件"}"#) } else { ok(sync) }
+        });
+        host.answer_next_prompt(Some(&[]));
+        let text = Studio.run_command("update-classpath", &host.invocation(), None).unwrap().unwrap();
+        assert!(text.contains("没有转换成 GBK：已恢复所有文件") && text.contains("· so/B.java"), "{text}");
+
+        let question = gbk_question(&serde_json::from_str::<Value>(sync).unwrap()["encodings"]).unwrap();
+        assert!(question.contains("2 个 Java 文件") && question.contains("44 个") && question.contains(r"\u0e01"), "{question}");
+        assert!(gbk_question(&json!({ "others": [] })).is_none() && gbk_question(&Value::Null).is_none());
     }
 
     #[test]
@@ -1172,6 +1435,8 @@ mod tests {
     fn the_dialog_saves_a_checked_home() {
         let host = MockHost::install().with_capabilities(CAPS);
         host.set_project_root(Some("/p"));
+        let listing = private_file("home-libraries", "/p", "json").unwrap();
+        host::fs::write_file(&listing, r#"{"libraries":[]}"#).unwrap();
         host.on_process("java", |args, _| {
             if args.iter().any(|a| a == "inspect") {
                 ok("{\"ok\":true,\"mainClass\":\"m\",\"modules\":3}")
@@ -1266,6 +1531,7 @@ mod tests {
         let host = MockHost::install().with_capabilities(CAPS);
         host.set_project_root(Some("/p"));
         cfg("/h").save("/p").unwrap();
+        host.add_file_bytes(".openidea/settings.toml", b"[projectStructure]\ncompilerOutput = \"build\"\n");
         host.set_commit_draft(Some(openidea_plugin::CommitDraft {
             changes: vec![openidea_plugin::CommitChange { path: "/p/a.java".into(), status: "modified".into(), ..Default::default() }],
             ..Default::default()
@@ -1274,7 +1540,8 @@ mod tests {
         host.on_process("java", |args, stdin| {
             let stdin = stdin.unwrap_or_default();
             if args[3] == "patch-plan" {
-                assert_eq!(stdin, r#"{"paths":["/p/a.java"]}"#);
+                assert_eq!(stdin, r#"{"outputs":["build/production/p"],"paths":["/p/a.java"]}"#);
+                assert!(args.iter().any(|a| a == "--home"));
                 return ok(r#"{"ok":true,"files":[],"modules":["pu"],"patchId":"x","stamp":"s"}"#);
             }
             assert!(args.iter().any(|a| a == "--home"));
@@ -1298,6 +1565,27 @@ mod tests {
         let reply: Value = serde_json::from_str(&reply).unwrap();
         assert_eq!(reply["zip"], json!("/out/a.zip"), "{reply}");
         assert!(host.storage()[PATCH_DEFAULTS].contains(r#""provider":"me""#));
+
+        // Old classes are exported only after a second yes.
+        host.on_process("java", |_, stdin| {
+            let req: Value = serde_json::from_str(stdin.unwrap()).unwrap();
+            assert_eq!(req["outputs"], json!(["build/production/p"]));
+            if req["overwrite"] != true {
+                return ok(r#"{"ok":false,"error":"已经有同名补丁：/out/a.zip。请改补丁名称。"}"#);
+            }
+            if req["allowStale"] != true {
+                return ok(r#"{"ok":false,"error":"以下文件的 class 比源码旧，可能没有重新编译：\n· pu/A.java"}"#);
+            }
+            ok(r#"{"ok":true,"zip":"/out/stale.zip","files":1}"#)
+        });
+        host.answer_next_prompt(Some(&[]));
+        host.answer_next_prompt(Some(&[]));
+        Studio.handle(PATCH_DIALOG, ViewEvent::Message(export.to_string()), &host.invocation()).unwrap();
+        assert!(host.view_messages().pop().unwrap().1.contains("/out/stale.zip"));
+        host.answer_next_prompt(Some(&[]));
+        host.answer_next_prompt(None);
+        Studio.handle(PATCH_DIALOG, ViewEvent::Message(export.to_string()), &host.invocation()).unwrap();
+        assert!(host.view_messages().pop().unwrap().1.contains("已取消"));
 
         // Declining the overwrite cancels.
         host.answer_next_prompt(None);

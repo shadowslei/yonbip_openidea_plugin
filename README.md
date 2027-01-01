@@ -6,19 +6,20 @@
 ## 原理
 
 OpenIDEA 的插件是沙箱里的 WebAssembly 组件，不能像 IDEA 插件那样直接改模块和类库。
-但 OpenIDEA 自己能做两件事：
+但 OpenIDEA 自己能做三件事：
 
-- 没有 Maven/Gradle 的项目，会读 Eclipse 的 `.classpath`：源码目录、输出目录和 jar 都从这里来；
+- 没有 Maven/Gradle 的项目，会读 Eclipse 的 `.classpath`：源码目录、输出目录和 jar 都从这里来（jdtls）；
+- 默认的 Java 分析器 java-analyzer 不读 `.classpath`，只认 Project Structure › Libraries，它存在 `.openidea/settings.toml`；
 - 运行配置存在 `.openidea/run.toml`，其中 Application 类型的配置用项目类路径 Run / Debug（调试走 java-debug，断点可用）。
 
 所以插件只负责界面（命令、菜单、Home 配置对话框），实际工作交给插件自带的 `nccstudio-helper.jar`：
-扫描 Home → 写 `.project`、`.classpath`，并在 `.openidea/run.toml` 里写入（或更新）「YonBIP高级版中间件」这一项，其他运行配置不动。 OpenIDEA 只在打开项目时读取 run.toml：配置写入或变化后，要 File → Close Project 再重新打开项目，运行配置列表里才会出现它（配置没变时不重写）。
+扫描 Home → 写 `.project`、`.classpath` 和 Libraries，并在 `.openidea/run.toml` 里写入（或更新）「YonBIP高级版中间件」这一项，其他运行配置不动。 OpenIDEA 只在打开项目时读取 run.toml：配置写入或变化后，要 File → Close Project 再重新打开项目，运行配置列表里才会出现它（配置没变时不重写）。
 
 | 原插件功能 | 这里的做法 |
 |---|---|
 | Home配置（Alt+H） | 工具菜单 / 项目右键「YonBIP高级版项目工具」/ Alt+H 打开对话框，按项目保存；第一次打开时读取原插件的配置 |
 | 数据源（Home配置里的数据库部分） | Home配置 › 数据源 页：选择数据源、设置基准库，修改类型/驱动/地址/端口/库名/OID/用户/密码；测试连接、保存数据源、复制为…、设为 design、删除（design 不能删）。类型和驱动来自 Home 的 `ierp/bin/dbdriverset.xml` |
-| 更新Home类路径 | 生成 `.classpath`，类库顺序与原插件一致：驱动、ant、external、lib、middleware、framework、各模块 public/client/private（含 extension、hyext、extra）、langlib、ejb、nccloud、ncchr、resources；同名不同版本的 jar 只保留最新版 |
+| 更新Home类路径 | 生成 `.classpath`，并把同样的类库写入 Project Structure › Libraries；类库顺序与原插件一致：驱动、ant、external、lib、middleware、framework、各模块 public/client/private（每一层 extension、hyext 在前，private 含 extra）、langlib、ejb、nccloud、ncchr、resources；每组里所有 class 目录排在 jar 前面，所以放进任一模块 `classes` 的补丁类优先于 jar 里的同名类；同名不同版本的 jar 只保留最新版 |
 | 中间件调试服务 | 生成 Application 运行配置：启动类自动识别（wj / tomcat），VM 参数沿用原插件模板，JDK 17 自动加 `--add-opens`；模块设为项目根（启动类在 Home 的 jar 里，OpenIDEA 自己找不到模块） |
 
 ## 安装
@@ -50,6 +51,8 @@ OpenIDEA 的插件是沙箱里的 WebAssembly 组件，不能像 IDEA 插件那�
 
 说明：
 
+- Libraries 存在项目的 `.openidea/settings.toml`（`projectStructure.libraries`）里，重新打开项目后仍在，也用于 Java 代码分析和运行配置的 `${classpath}`。本插件只管理名称以「YonBIP Home ·」开头的库：每次更新或切换 Home 时整组替换，所以不要在这些库里手工加 jar，请另建一个库；其他库和设置保持原样。设置文件不是有效的 TOML 或刚被别处改过时不写入，并提示原因。
+- 源码以 GBK 为主而项目没有设置编码时，把项目编码设为 GBK（`editor.encodings.project`）：OpenIDEA 整个项目用一种编码编译，默认 UTF-8，GBK 源码会报 `unmappable character`。已经设置过的不改。GBK 项目里有 UTF-8 的 Java 文件时，会列出来并询问是否转换成 GBK：同意后先备份到项目的 `.openidea/encoding-backup/<时间>/`（不进 Git），全部核对无误才写入，写入失败自动恢复。只改编码，GBK 没有的字（泰文、表情符号等）写成 `\uXXXX` 转义，编译结果不变。不同意就不改源码。
 - 项目里原有的、不是本插件生成的 `.classpath` 会先备份成 `.classpath.bak`。
 - 编译输出在 `out/classes`。
 - 运行用的 JDK：Home 自带的 JDK 能在本机运行就用它；从 Linux 服务器拷来的 Home 自带的是 Linux JDK，这时在 macOS 上用 `java_home` 找本机同版本的 JDK（2312 是 17）；都找不到就用 OpenIDEA 的项目 JDK。
@@ -88,13 +91,14 @@ Action 类在项目里有源码时，回车直接打开这个类；没有源码�
 - 提交窗口的提交信息菜单 →「导出补丁包（本次提交的文件）」：导出本次提交包含的文件（删除的不导出；需要 `vcs.read` 权限）。
 - 对话框与原插件一致：补丁名称（默认 `patch_补丁_V1_提供者_时间`）、类型、优先级、提供者/部门（必填，会记住）、导出目录、是否带源码、适用版本/OS/中间件/数据库、BUG 列表、安装说明。
 - 结构按 NCC 补丁：`src/public` → `replacement/modules/<模块>/classes`，`src/private` → `modules/<模块>/META-INF/classes`，`src/client` → `hotwebs/nccloud/WEB-INF/classes`，`yyconfig` → `replacement/hotwebs/nccloud/WEB-INF/extend/yyconfig`，`resources` → `replacement/resources`，`META-INF`/`METADATA` → `modules/<模块>/…`，`*.sql` → `sql/`；另生成 `installpatch.xml`、`packmetadata.xml`、`readme.txt`。
-- class 取自项目编译输出（`.classpath` 的 output，默认 `out/classes`），连同内部类 `$*.class`；没编译过会提示先 Build。
+- class 取自项目的编译输出目录：`.classpath` 的 output（默认 `out/classes`）、`out/production/*`（OpenIDEA 和 IDEA 的编译输出），以及 Project Structure 里设置的输出目录。同一个类在多个目录里都有时取最近编译的那一份，内部类 `$*.class` 和主类取自同一个目录。对话框列出每个 Java 文件的 class 来自哪里、什么时候编译的。
+- 没有编译过的文件，或 class 的 Java 版本高于 Home 自带 JDK（中间件加载不了）时不导出；class 比源码旧时先列出来，确认后才导出。
 
 ## 权限说明
 
 | 权限 | 用途 |
 |---|---|
-| `process:java` | 运行插件包里自带的 `nccstudio-helper.jar`（源码在 `helper/`，由 `build.sh` 构建后嵌入 wasm）。它在用户执行命令时：扫描 Home 的 jar 生成 `.classpath` 和 `.openidea/run.toml`；读写 Home 的 `ierp/bin/prop.xml`（数据源，含加密的密码）；用 JDBC 测试用户配置的数据库连接；建立接口索引（缓存在项目的 `.openidea/` 下）；把组件的 yyconfig/upm/rest/resources 复制到 Home；把编译输出和源码打成补丁 zip。除测试数据库连接外不访问网络，不上传任何数据。 |
+| `process:java` | 运行插件包里自带的 `nccstudio-helper.jar`（源码在 `helper/`，由 `build.sh` 构建后嵌入 wasm）。它在用户执行命令时：扫描 Home 的 jar 生成 `.classpath`、`.openidea/run.toml` 和 `.openidea/settings.toml` 里的 Libraries；读写 Home 的 `ierp/bin/prop.xml`（数据源，含加密的密码）；用 JDBC 测试用户配置的数据库连接；建立接口索引（缓存在项目的 `.openidea/` 下）；把组件的 yyconfig/upm/rest/resources 复制到 Home；把编译输出和源码打成补丁 zip。除测试数据库连接外不访问网络，不上传任何数据。 |
 | `project.read` | 读取项目根目录和所选文件。 |
 | `storage` | 按项目保存 Home 配置和补丁对话框的默认值。 |
 | `clipboard` | 复制类名、补丁路径。 |

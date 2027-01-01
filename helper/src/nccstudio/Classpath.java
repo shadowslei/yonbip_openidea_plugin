@@ -4,6 +4,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -14,18 +15,23 @@ import java.util.regex.Pattern;
 /**
  * The Home's development classpath, in the order the IDEA plugin builds its
  * libraries: DB drivers, Ant, product common, middleware, framework, the
- * modules' public / client / private layers (with extension and hyext), the
+ * modules' public / client / private layers (extension and hyext first), the
  * language packs, generated EJB, the nccloud and ncchr web apps, resources.
+ * Within a library every class folder comes before the jars: a class patched into any
+ * module's `classes` wins over a copy of it in another module's jar.
  */
 final class Classpath {
     /** One library: a jar or a class folder, with its sources when present. */
     static final class Entry {
         final String path;
         final String sourcePath;
+        /** The IDEA plugin's library this belongs to, e.g. `Module_Public_Library`. */
+        final String group;
 
-        Entry(String path, String sourcePath) {
+        Entry(String path, String sourcePath, String group) {
             this.path = path;
             this.sourcePath = sourcePath;
+            this.group = group;
         }
     }
 
@@ -33,15 +39,23 @@ final class Classpath {
 
     private final List<File> ordered = new ArrayList<File>();
     private final Set<String> seen = new LinkedHashSet<String>();
+    private final Map<File, String> groups = new HashMap<File, String>();
+    /** The library that files are being added to. */
+    private String group;
 
     static List<Entry> collect(Home home) {
         Classpath cp = new Classpath();
+        cp.group = "DB_Drive_Library";
         cp.jarsUnder(home.file("driver"), true);
+        cp.group = "Ant_Library";
         cp.layer(home.file("ant"));
+        cp.group = "Product_Common_Library";
         cp.layer(home.file("external"));
         cp.jarsIn(home.file("lib"));
+        cp.group = "Middleware_Library";
         cp.layer(home.file("middleware"));
         cp.jarsIn(home.file("middleware"));
+        cp.group = "Framework_Library";
         cp.layer(home.file("framework"));
         cp.jarsIn(home.file("framework"));
 
@@ -55,34 +69,44 @@ final class Classpath {
                 }
             }
         }
-        // public
+        List<File> clientDirs = new ArrayList<File>();
+        List<File> privateDirs = new ArrayList<File>();
         for (File m : moduleDirs) {
-            cp.layer(new File(m, "extension"));
-            cp.layer(new File(m, "hyext"));
-            cp.layer(m);
+            clientDirs.add(new File(m, "client"));
+            privateDirs.add(new File(m, "META-INF"));
         }
-        // client
-        for (File m : moduleDirs) {
-            File client = new File(m, "client");
-            cp.layer(new File(client, "extension"));
-            cp.layer(new File(client, "hyext"));
-            cp.layer(client);
-        }
-        // private
-        for (File m : moduleDirs) {
-            File meta = new File(m, "META-INF");
-            cp.layer(new File(meta, "extension"));
-            cp.layer(new File(meta, "hyext"));
-            cp.layer(meta);
+        cp.moduleLayers("Public", moduleDirs);
+        cp.moduleLayers("Client", clientDirs);
+        cp.moduleLayers("Private", privateDirs);
+        for (File meta : privateDirs) {
             cp.layer(new File(meta, "extra"));
         }
+        cp.group = "Module_Lang_Library";
         cp.jarsUnder(home.file("langlib"), true);
+        cp.group = "Generated_EJB";
         cp.classFolder(home.file("ejb"));
         cp.jarsIn(home.file("ejb"));
+        cp.group = "NCCloud_Library";
         cp.layer(home.file("hotwebs/nccloud/WEB-INF"));
+        cp.group = "NCCHr_Library";
         cp.layer(home.file("hotwebs/ncchr/WEB-INF"));
+        cp.group = "resources";
         cp.classFolder(home.file("resources"));
         return cp.entries();
+    }
+
+    /** One side of every module: what extends the modules comes before the modules themselves. */
+    private void moduleLayers(String side, List<File> dirs) {
+        for (String kind : new String[] {"extension", "hyext"}) {
+            group = Character.toUpperCase(kind.charAt(0)) + kind.substring(1) + "_" + side + "_Library";
+            for (File d : dirs) {
+                layer(new File(d, kind));
+            }
+        }
+        group = "Module_" + side + "_Library";
+        for (File d : dirs) {
+            layer(d);
+        }
     }
 
     /** `dir/classes` and `dir/lib/*.jar`, as each layer of a module is laid out. */
@@ -134,6 +158,7 @@ final class Classpath {
         String key = f.getAbsolutePath();
         if (seen.add(key)) {
             ordered.add(f.getAbsoluteFile());
+            groups.put(f.getAbsoluteFile(), group);
         }
     }
 
@@ -165,7 +190,26 @@ final class Classpath {
                 }
                 chosen = newest.get(nv[0]);
             }
-            out.add(new Entry(chosen.getPath(), sourcesOf(chosen)));
+            out.add(new Entry(chosen.getPath(), sourcesOf(chosen), groups.get(f)));
+        }
+        return foldersFirst(out);
+    }
+
+    /** Each library's class folders, then its jars; otherwise in the same order. */
+    private static List<Entry> foldersFirst(List<Entry> entries) {
+        Map<String, List<Entry>> folders = new LinkedHashMap<String, List<Entry>>();
+        Map<String, List<Entry>> jars = new HashMap<String, List<Entry>>();
+        for (Entry e : entries) {
+            if (!folders.containsKey(e.group)) {
+                folders.put(e.group, new ArrayList<Entry>());
+                jars.put(e.group, new ArrayList<Entry>());
+            }
+            (new File(e.path).isDirectory() ? folders : jars).get(e.group).add(e);
+        }
+        List<Entry> out = new ArrayList<Entry>();
+        for (String group : folders.keySet()) {
+            out.addAll(folders.get(group));
+            out.addAll(jars.get(group));
         }
         return out;
     }

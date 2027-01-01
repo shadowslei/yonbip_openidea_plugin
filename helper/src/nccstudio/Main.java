@@ -19,6 +19,10 @@ import java.util.Map;
  *   version                         helper version
  *   inspect --home H                validate a Home and describe it
  *   sync    --home H --project R    write .project / .classpath / .openidea/run.toml
+ *           --libraries-out F       also write the Home's libraries, grouped, as JSON to F
+ *   convert-gbk --project R         convert the UTF-8 sources on stdin ({"files": [...]}) to GBK
+ *   write-settings --project R --from F --expect HASH|absent
+ *                                   replace .openidea/settings.toml with F unless it changed meanwhile
  *           [--hotwebs nccloud,fs,yonbip] [--exmodules a,b] [--xmx 1024m]
  *           [--jdk17 auto|true|false] [--java auto|java|/path/to/bin/java]
  *           [--vmextra "-Da=b -Dc=d"] [--no-classpath] [--no-runconfig]
@@ -81,7 +85,7 @@ public final class Main {
 
     static Json run(String[] args) throws Exception {
         if (args.length == 0) {
-            throw new UserError("缺少命令：version | inspect | sync | legacy | db-list | db-test | db-save | api-find | api-export | api-sources | copy-config | copy-resources | patch-plan | patch-export");
+            throw new UserError("缺少命令：version | inspect | sync | write-settings | convert-gbk | legacy | db-list | db-test | db-save | api-find | api-export | api-sources | copy-config | copy-resources | patch-plan | patch-export");
         }
         String command = args[0];
         Map<String, String> flags = parseFlags(args);
@@ -125,7 +129,8 @@ public final class Main {
                     : HomeCopy.resources(home, project, paths);
         }
         if ("patch-plan".equals(command)) {
-            return Patch.plan(projectDir(flags), paths(JsonIn.object(stdin())));
+            String home = flags.get("home");
+            return Patch.plan(home == null ? null : Home.open(home), projectDir(flags), JsonIn.object(stdin()));
         }
         if ("patch-export".equals(command)) {
             String home = flags.get("home");
@@ -133,6 +138,12 @@ public final class Main {
         }
         if ("legacy".equals(command)) {
             return Legacy.read(new File(require(flags, "project")).getAbsoluteFile());
+        }
+        if ("convert-gbk".equals(command)) {
+            return GbkConverter.convert(projectDir(flags), strings(JsonIn.object(stdin()), "files"));
+        }
+        if ("write-settings".equals(command)) {
+            return ProjectSettings.replace(projectDir(flags), new File(require(flags, "from")), require(flags, "expect"));
         }
         if ("sync".equals(command)) {
             Home home = Home.open(require(flags, "home"));
@@ -147,8 +158,13 @@ public final class Main {
                 ProjectFiles.Written written = ProjectFiles.writeEclipse(project, libraries);
                 result.put("libraries", libraries.size())
                         .put("sources", Json.arr(written.sources))
+                        .put("encodings", SourceEncodings.scan(project, written.sources).json())
                         .put("classpathFile", written.classpath.getPath())
                         .put("backup", written.backup == null ? null : written.backup.getPath());
+                String out = flags.get("libraries-out");
+                if (out != null) {
+                    ProjectSettings.writeLibraries(new File(out), libraries);
+                }
             }
             if (!flags.containsKey("no-runconfig")) {
                 boolean changed = ProjectFiles.writeServerRunConfig(project, home, settings);
@@ -173,8 +189,12 @@ public final class Main {
 
     /** The request's `paths` list (absolute paths). */
     static List<String> paths(Map<String, Object> req) {
+        return strings(req, "paths");
+    }
+
+    static List<String> strings(Map<String, Object> req, String key) {
         List<String> out = new java.util.ArrayList<String>();
-        Object v = req.get("paths");
+        Object v = req.get(key);
         if (v instanceof List) {
             for (Object o : (List<?>) v) {
                 if (o != null && !String.valueOf(o).trim().isEmpty()) {

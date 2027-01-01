@@ -287,7 +287,7 @@
   $("save").onclick = () => { setBusy(true); show("正在检查并保存…"); send({ op: "save", config: config(), sync: false }); };
   $("saveSync").onclick = () => {
     setBusy(true);
-    show("正在扫描 Home 并生成 .classpath 和启动配置，Home 较大时需要几秒钟…");
+    show("正在扫描 Home 并生成 .classpath、Libraries 和启动配置，Home 较大时需要几秒钟…");
     send({ op: "save", config: config(), sync: true });
   };
   $("hotwebs").addEventListener("input", renderChips);
