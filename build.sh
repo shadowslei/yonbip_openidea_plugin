@@ -22,6 +22,7 @@ java -cp helper/build/classes:helper/build/test nccstudio.ClasspathTest
 java -cp helper/build/classes:helper/build/test nccstudio.PatchTest
 java -cp helper/build/classes:helper/build/test nccstudio.SourceEncodingsTest
 java -cp helper/build/classes:helper/build/test nccstudio.GbkConverterTest
+java -cp helper/build/classes:helper/build/test nccstudio.ApiCacheTest
 
 echo "==> plugin"
 cd plugin

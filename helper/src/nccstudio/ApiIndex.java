@@ -10,10 +10,17 @@ import java.io.InputStream;
 import java.io.OutputStreamWriter;
 import java.io.Writer;
 import java.nio.charset.Charset;
+import java.nio.file.FileVisitOption;
+import java.nio.file.FileVisitResult;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.EnumSet;
 import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -22,6 +29,12 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.ThreadFactory;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
@@ -32,13 +45,14 @@ import java.util.zip.ZipFile;
  * (or `/nccloud/api/uapbd/...`): every JAX-RS `@Path` of the project's sources and of
  * the Home's module jars and class folders, joined class path + method path.
  *
- * Jar results are cached per jar (path, size, modification time) under
- * `~/.nccstudio/api-index`, so only the first search reads every jar.
+ * Results are cached per jar, class folder and action XML (path, size, modification time) under
+ * `~/.nccstudio/api-index`, so only the first search reads them all.
  */
 final class ApiIndex {
     private static final Charset UTF8 = Charset.forName("UTF-8");
     private static final byte[] PATH_MARK = "/ws/rs/Path;".getBytes(UTF8);
     private static final int LIMIT = 60;
+    private static final int THREADS = 4;
 
     /** One endpoint. */
     static final class Api {
@@ -74,7 +88,7 @@ final class ApiIndex {
     private ApiIndex() {}
 
     /** Every endpoint: the project's sources first, then the Home's (deduplicated). */
-    static List<Api> all(Home home, File project, boolean refresh, int[] stats) throws IOException {
+    static List<Api> all(final Home home, File project, final boolean refresh, int[] stats) throws IOException {
         List<Api> all = new ArrayList<Api>();
         Set<String> fromSource = new LinkedHashSet<String>();
         Map<String, File> classes = new HashMap<String, File>();
@@ -89,14 +103,39 @@ final class ApiIndex {
                 fromSource.add(a.path + "\t" + ACTION);
             }
         }
+        List<Api> homeActions;
+        List<Api> homeRest;
+        // Mostly waiting for the disk: the actions and the class folders are checked side by side.
+        ExecutorService pool = Executors.newFixedThreadPool(THREADS, new ThreadFactory() {
+            public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, "api-index");
+                t.setDaemon(true);
+                return t;
+            }
+        });
+        try {
+            final Map<String, File> projectClasses = classes;
+            final int[] actionStats = new int[2];
+            Future<List<Api>> actions = pool.submit(new Callable<List<Api>>() {
+                public List<Api> call() throws IOException {
+                    return Actions.home(home, refresh, actionStats, projectClasses);
+                }
+            });
+            homeRest = compiled(home, refresh, stats, pool);
+            homeActions = get(actions);
+            stats[0] += actionStats[0];
+            stats[1] += actionStats[1];
+        } finally {
+            pool.shutdownNow();
+        }
         Set<String> seen = new LinkedHashSet<String>();
-        for (Api a : Actions.home(home, refresh, stats, classes)) {
+        for (Api a : homeActions) {
             // The project's action XML overrides the Home's of the same name.
             if (!fromSource.contains(a.path + "\t" + ACTION) && seen.add(a.path + "\t" + a.className)) {
                 all.add(a);
             }
         }
-        for (Api a : compiled(home, refresh, stats)) {
+        for (Api a : homeRest) {
             // The project's own copy wins over the one compiled into the Home; a class in
             // two jars (lib and META-INF/lib) is listed once.
             if (!fromSource.contains(a.className + "#" + a.method)
@@ -105,6 +144,25 @@ final class ApiIndex {
             }
         }
         return all;
+    }
+
+    /** A pool task's result; its failure is rethrown as it was. */
+    private static <T> T get(Future<T> task) throws IOException {
+        try {
+            return task.get();
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof IOException) {
+                throw (IOException) cause;
+            }
+            if (cause instanceof RuntimeException) {
+                throw (RuntimeException) cause;
+            }
+            throw new IOException(cause);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("已中断", e);
+        }
     }
 
     /**
@@ -497,20 +555,32 @@ final class ApiIndex {
     // ---------------------------------------------------------------- Home jars
 
     /** Module jars and class folders (and hotwebs), where the REST resources live. */
-    static List<Api> compiled(Home home, boolean refresh, int[] stats) throws IOException {
+    static List<Api> compiled(Home home, boolean refresh, int[] stats, ExecutorService pool) throws IOException {
         File cacheFile = cacheFile(home);
         Map<String, List<String[]>> cache = refresh ? new HashMap<String, List<String[]>>() : readCache(cacheFile);
         Map<String, List<String[]>> next = new LinkedHashMap<String, List<String[]>>();
         List<Api> out = new ArrayList<Api>();
         String modules = ProjectFiles.slashes(home.file("modules").getPath()) + "/";
         String hotwebs = ProjectFiles.slashes(home.file("hotwebs").getPath()) + "/";
+        List<File> files = new ArrayList<File>();
+        List<Future<Long>> stamps = new ArrayList<Future<Long>>();
         for (Classpath.Entry e : Classpath.collect(home)) {
             String path = ProjectFiles.slashes(e.path);
             if (!path.startsWith(modules) && !path.startsWith(hotwebs)) {
                 continue;
             }
-            File f = new File(e.path);
-            String key = path + "\t" + f.length() + "\t" + stamp(f);
+            final File f = new File(e.path);
+            files.add(f);
+            stamps.add(pool.submit(new Callable<Long>() {
+                public Long call() throws IOException {
+                    return stamp(f);
+                }
+            }));
+        }
+        for (int i = 0; i < files.size(); i++) {
+            File f = files.get(i);
+            String path = ProjectFiles.slashes(f.getPath());
+            String key = path + "\t" + f.length() + "\t" + get(stamps.get(i));
             stats[0]++;
             List<String[]> rows = cache.get(key);
             if (rows == null) {
@@ -538,26 +608,35 @@ final class ApiIndex {
     }
 
     /** A class folder's stamp: the newest class file in it (folders change in place). */
-    static long stamp(File f) {
+    static long stamp(File f) throws IOException {
         if (!f.isDirectory()) {
             return f.lastModified();
         }
-        long[] newest = {f.lastModified()};
-        newest(f, newest, 0);
-        return newest[0];
-    }
-
-    private static void newest(File dir, long[] newest, int depth) {
-        File[] children = dir.listFiles();
-        if (children == null || depth > 20) {
-            return;
-        }
-        for (File c : children) {
-            newest[0] = Math.max(newest[0], c.lastModified());
-            if (c.isDirectory()) {
-                newest(c, newest, depth + 1);
+        final long[] newest = {f.lastModified()};
+        // Reads the times along with the listing, not file by file.
+        Files.walkFileTree(f.toPath(), EnumSet.of(FileVisitOption.FOLLOW_LINKS), 21, new SimpleFileVisitor<Path>() {
+            @Override
+            public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes a) {
+                return visitFile(dir, a);
             }
-        }
+
+            @Override
+            public FileVisitResult visitFile(Path p, BasicFileAttributes a) {
+                newest[0] = Math.max(newest[0], a.lastModifiedTime().toMillis());
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public FileVisitResult visitFileFailed(Path p, IOException e) {
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public FileVisitResult postVisitDirectory(Path dir, IOException e) {
+                return FileVisitResult.CONTINUE;
+            }
+        });
+        return newest[0];
     }
 
     private static void scanJar(File jar, List<String[]> rows) throws IOException {
@@ -776,7 +855,8 @@ final class ApiIndex {
         if (!dir.isDirectory() && !dir.mkdirs()) {
             return;
         }
-        File tmp = new File(f.getPath() + ".tmp");
+        // Its own name: the dialog and the search tab may write at the same time.
+        File tmp = new File(f.getPath() + "." + Long.toHexString(System.nanoTime()) + ".tmp");
         try {
             Writer w = new OutputStreamWriter(new FileOutputStream(tmp), UTF8);
             try {

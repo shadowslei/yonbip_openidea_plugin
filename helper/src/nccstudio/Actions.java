@@ -4,9 +4,17 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.nio.charset.Charset;
+import java.nio.file.FileVisitOption;
+import java.nio.file.FileVisitResult;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.Enumeration;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -21,7 +29,7 @@ import java.util.zip.ZipFile;
  *
  * Read from the project's `src/client/yyconfig`, and from the Home's
  * `hotwebs/nccloud/WEB-INF/extend/yyconfig`, `WEB-INF/classes`, `WEB-INF/lib/*.jar` and
- * `external/classes`. Jars are cached like the REST index (path, size, time).
+ * `external/classes`. Files and jars are cached like the REST index (path, size, time).
  */
 final class Actions {
     private static final Charset UTF8 = Charset.forName("UTF-8");
@@ -30,6 +38,9 @@ final class Actions {
     private static final Pattern CLAZZ = Pattern.compile("<clazz>\\s*([^<]*?)\\s*</clazz>");
     private static final Pattern LABEL = Pattern.compile("<la(?:bel|ble)>\\s*([^<]*?)\\s*</la(?:bel|ble)>");
     private static final Pattern TYPE_DECL = Pattern.compile("\\b(?:class|interface|enum)\\s+(\\w+)");
+
+    /** Fields of a {@link #parse} row. */
+    private static final int COLUMNS = 7;
 
     private Actions() {}
 
@@ -111,19 +122,41 @@ final class Actions {
             throws IOException {
         List<ApiIndex.Api> out = new ArrayList<ApiIndex.Api>();
         Map<File, Object[]> sourceLines = new HashMap<File, Object[]>();
-        // Plain folders: read every time (a few thousand small files, well under a second).
+        // Plain folders: thousands of small files, each cached by path, size and time.
+        File xmlCacheFile = cacheFile(home, "-xml");
+        Map<String, List<String[]>> xmlCache = readCache(xmlCacheFile, refresh);
+        Map<String, List<String[]>> xmlNext = new LinkedHashMap<String, List<String[]>>();
+        boolean parsed = false;
         for (String dir : new String[] {
                 "hotwebs/nccloud/WEB-INF/extend/yyconfig",
                 "hotwebs/nccloud/WEB-INF/classes/yyconfig",
                 "external/classes"}) {
             File f = home.file(dir);
-            if (f.isDirectory()) {
-                walkHome(f, f.getName().equals("yyconfig"), out, 0);
+            if (!f.isDirectory()) {
+                continue;
+            }
+            for (String key : actionFiles(f)) {
+                List<String[]> rows = xmlCache.get(key);
+                if (rows == null) {
+                    parsed = true;
+                    String path = key.substring(0, key.lastIndexOf('\t', key.lastIndexOf('\t') - 1));
+                    rows = parse(decode(ApiIndex.readAll(new FileInputStream(path))), ProjectFiles.slashes(path));
+                    for (String[] r : rows) {
+                        r[5] = "0"; // outside the project: OpenIDEA can't open it
+                    }
+                }
+                xmlNext.put(key, rows);
+                for (String[] r : rows) {
+                    out.add(api(r));
+                }
             }
         }
+        if (parsed || xmlNext.size() != xmlCache.size()) {
+            ApiIndex.writeCache(xmlCacheFile, xmlNext);
+        }
         // Jars: cached by path, size and time.
-        File cacheFile = new File(ApiIndex.cacheFile(home).getPath().replaceFirst("\\.tsv$", "-actions.tsv"));
-        Map<String, List<String[]>> cache = refresh ? new HashMap<String, List<String[]>>() : ApiIndex.readCache(cacheFile);
+        File cacheFile = cacheFile(home, "-actions");
+        Map<String, List<String[]>> cache = readCache(cacheFile, refresh);
         Map<String, List<String[]>> next = new LinkedHashMap<String, List<String[]>>();
         int read = 0;
         for (String dir : new String[] {"hotwebs/nccloud/WEB-INF/lib", "external/lib"}) {
@@ -165,23 +198,64 @@ final class Actions {
         return out;
     }
 
-    private static void walkHome(File dir, boolean inConfig, List<ApiIndex.Api> out, int depth) throws IOException {
-        File[] children = dir.listFiles();
-        if (children == null || depth > 30) {
-            return;
+    static File cacheFile(Home home, String suffix) {
+        return new File(ApiIndex.cacheFile(home).getPath().replaceFirst("\\.tsv$", suffix + ".tsv"));
+    }
+
+    /** Cached rows per file; an entry with a damaged row is left out, so its file is read again. */
+    private static Map<String, List<String[]>> readCache(File file, boolean refresh) {
+        if (refresh) {
+            return new HashMap<String, List<String[]>>();
         }
-        for (File c : children) {
-            if (c.isDirectory()) {
-                walkHome(c, inConfig || "yyconfig".equals(c.getName()), out, depth + 1);
-            } else if (inConfig && c.getName().endsWith(".xml") && c.length() < 4 * 1024 * 1024) {
-                String text = decode(ApiIndex.readAll(new FileInputStream(c)));
-                for (String[] r : parse(text, ProjectFiles.slashes(c.getPath()))) {
-                    ApiIndex.Api a = api(r);
-                    a.line = 0; // outside the project: OpenIDEA can't open it
-                    out.add(a);
+        Map<String, List<String[]>> cache = ApiIndex.readCache(file);
+        for (Iterator<List<String[]>> it = cache.values().iterator(); it.hasNext(); ) {
+            for (String[] r : it.next()) {
+                if (r.length != COLUMNS) {
+                    it.remove();
+                    break;
                 }
             }
         }
+        return cache;
+    }
+
+    /** The XML files under `yyconfig` folders in `root`, as cache keys: path, size, time. */
+    private static List<String> actionFiles(final File root) throws IOException {
+        final List<String> keys = new ArrayList<String>();
+        // Sizes and times come with the listing, so unchanged files aren't touched at all.
+        Files.walkFileTree(root.toPath(), EnumSet.of(FileVisitOption.FOLLOW_LINKS), 31, new SimpleFileVisitor<Path>() {
+            private Path config;
+
+            @Override
+            public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes a) {
+                if (config == null && "yyconfig".equals(String.valueOf(dir.getFileName()))) {
+                    config = dir;
+                }
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public FileVisitResult visitFile(Path p, BasicFileAttributes a) {
+                if (config != null && !a.isDirectory() && a.size() < 4 * 1024 * 1024 && p.toString().endsWith(".xml")) {
+                    keys.add(p + "\t" + a.size() + "\t" + a.lastModifiedTime().toMillis());
+                }
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public FileVisitResult visitFileFailed(Path p, IOException e) {
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public FileVisitResult postVisitDirectory(Path dir, IOException e) {
+                if (dir.equals(config)) {
+                    config = null;
+                }
+                return FileVisitResult.CONTINUE;
+            }
+        });
+        return keys;
     }
 
     private static void scanJar(File jar, String path, List<String[]> rows) throws IOException {

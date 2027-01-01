@@ -73,7 +73,7 @@ Action 类在项目里有源码时，回车直接打开这个类；没有源码�
 **对话框**：Tools → 「按接口地址查找类」（Ctrl+Alt+U）。输入 OpenAPI 地址（`uapbd/supplier/query`、`/nccloud/api/pu/invoice/save`，带 `http://host:port` 和 `?参数` 也可以）、类名或方法名，列出对应的类和方法：
 
 - 来源：项目源码里的 `@Path`，加上 Home 的 `modules`、`hotwebs` 下所有 jar 和 `META-INF/classes` 里编译好的 `@Path`（类上的路径 + 方法上的路径）。项目源码里的同名类优先。
-- 第一次查找读取所有 jar（mixue2305 约 3100 个，10 秒左右），结果按 jar 缓存在 `~/.nccstudio/api-index/`，之后 1 秒内；jar 变了会自动重读，「重建索引」强制全部重读。
+- 第一次查找读取所有 jar（mixue2305 约 3100 个，10 秒左右），结果按 jar、class 目录和 action xml 缓存在 `~/.nccstudio/api-index/`，之后约 1 秒；文件的大小或修改时间变了会自动重读，「重建索引」强制全部重读。
 - 完全匹配排在最前（左侧绿条）；没有完全匹配时按路径段、方法名相近程度列出。
 - 项目源码的结果可「打开源码」直接跳到行；Home 里的类点「复制类名」，再用 Navigate → Class（作用域 All Places）粘贴打开反编译的类。
 
