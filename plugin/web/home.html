@@ -362,8 +362,6 @@
     if (d.driverType) $("driverType").value = d.driverType;
     $("dbHost").value = d.host; $("dbPort").value = d.port; $("dbName").value = d.dbName;
     $("dbOid").value = d.oid; $("dbUser").value = d.user; $("dbPassword").value = "";
-    $("dbPassword").placeholder = !d.hasPassword ? "未设置"
-      : d.passwordReadable ? "已保存，不修改请留空" : "已保存（无法解密），不修改请留空";
     $("dbDelete").disabled = d.name === "design";
     preview();
   }
@@ -371,6 +369,30 @@
   function preview() {
     const d = current();
     $("dbUrl").textContent = d && d.type === $("dbType").value ? "当前：" + d.url : "";
+    passwordHint();
+  }
+
+  // The saved password is only for the connection it was saved with; the helper refuses it for another.
+  function needsPassword() {
+    const d = current();
+    return !!d && d.hasPassword && !$("dbPassword").value && !(
+      d.type === $("dbType").value && d.driverType === $("driverType").value && d.host === $("dbHost").value.trim()
+      && d.port === $("dbPort").value.trim() && d.dbName === $("dbName").value.trim() && d.user === $("dbUser").value.trim());
+  }
+
+  function passwordHint() {
+    const d = current();
+    if (!d) return;
+    $("dbPassword").placeholder = !d.hasPassword ? "未设置"
+      : needsPassword() ? "连接信息已修改，请重新输入密码"
+      : d.passwordReadable ? "已保存，不修改请留空" : "已保存（无法解密），不修改请留空";
+  }
+
+  function askPassword() {
+    if (!needsPassword()) return false;
+    showDb("类型、驱动、地址、端口、数据库名或用户改过了，不能沿用已保存的密码，请重新输入密码。", "error");
+    $("dbPassword").focus();
+    return true;
   }
 
   function dbRequest(extra) {
@@ -392,11 +414,14 @@
   $("ds").onchange = () => { showDb(""); fillDb(); };
   $("dbType").onchange = () => { fillDrivers(false); };
   $("driverType").onchange = driverPort;
+  for (const id of ["dbHost", "dbPort", "dbName", "dbUser", "dbPassword"]) $(id).addEventListener("input", passwordHint);
   $("dbTest").onclick = () => {
+    if (askPassword()) return;
     setBusy(true); showDb("正在连接数据库，最多等 30 秒…");
     send(Object.assign(dbRequest(), { op: "db-test" }));
   };
   const saveDb = (extra, text) => {
+    if (extra.action !== "delete" && askPassword()) return;
     setBusy(true); showDb(text);
     send(Object.assign(dbRequest(extra), { op: "db-save" }));
   };

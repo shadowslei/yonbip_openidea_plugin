@@ -1,8 +1,6 @@
 package nccstudio;
 
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -18,12 +16,24 @@ import java.util.Set;
  * - every `resources` folder of a component → `<Home>/resources/`
  *
  * Folders are merged and files overwritten, as the IDEA plugin does; files whose
- * content is already the same are left alone and counted as unchanged.
+ * content is already the same are left alone and counted as unchanged. Everything is
+ * checked before the first file is written: sources must be in the project and targets in
+ * the Home, also through symbolic links ({@link SafeFiles}).
  */
 final class HomeCopy {
     private static final int LIST_LIMIT = 40;
 
     private HomeCopy() {}
+
+    private static final class Copy {
+        final File from;
+        final File to;
+
+        Copy(File from, File to) {
+            this.from = from;
+            this.to = to;
+        }
+    }
 
     static final class Result {
         int copied;
@@ -42,6 +52,7 @@ final class HomeCopy {
     /** yyconfig, upm and rest files. */
     static Json config(Home home, File project, List<String> paths) throws IOException {
         Result r = new Result();
+        List<Copy> copies = new ArrayList<Copy>();
         File yyconfig = home.file("hotwebs/nccloud/WEB-INF/extend/yyconfig");
         Set<File> modules = Modules.covered(project, paths);
         if (modules.isEmpty()) {
@@ -53,7 +64,7 @@ final class HomeCopy {
             List<File> configs = new ArrayList<File>();
             findYyconfig(m, configs, 0);
             for (File dir : configs) {
-                copyTree(dir, yyconfig, home, r);
+                tree(dir, yyconfig, copies);
             }
             if (name == null) {
                 r.skipped.add(m.getName() + "：module.xml 里没有 name，upm/rest 没有复制");
@@ -61,15 +72,17 @@ final class HomeCopy {
             }
             File target = home.file("modules/" + name + "/META-INF");
             for (File f : upmAndRest(m)) {
-                copy(f, new File(target, f.getName()), home, r);
+                copies.add(new Copy(f, new File(target, f.getName())));
             }
         }
+        copy(copies, home, project, r);
         return r.json();
     }
 
     /** Every `resources` folder of the components. */
     static Json resources(Home home, File project, List<String> paths) throws IOException {
         Result r = new Result();
+        List<Copy> copies = new ArrayList<Copy>();
         Set<File> modules = Modules.covered(project, paths);
         if (modules.isEmpty()) {
             throw new Main.UserError("所选位置下没有业务组件（含 META-INF/module.xml 的目录）");
@@ -81,9 +94,10 @@ final class HomeCopy {
             List<File> dirs = new ArrayList<File>();
             findNamed(m, "resources", dirs, 0);
             for (File dir : dirs) {
-                copyTree(dir, target, home, r);
+                tree(dir, target, copies);
             }
         }
+        copy(copies, home, project, r);
         return r.json();
     }
 
@@ -148,7 +162,7 @@ final class HomeCopy {
 
     // ---------------------------------------------------------------- copying
 
-    private static void copyTree(File from, File to, Home home, Result r) throws IOException {
+    private static void tree(File from, File to, List<Copy> out) {
         File[] children = from.listFiles();
         if (children == null) {
             return;
@@ -160,42 +174,38 @@ final class HomeCopy {
                 continue; // .DS_Store, .svn, .git
             }
             if (c.isDirectory()) {
-                copyTree(c, new File(to, n), home, r);
+                tree(c, new File(to, n), out);
             } else {
-                copy(c, new File(to, n), home, r);
+                out.add(new Copy(c, new File(to, n)));
             }
         }
     }
 
-    private static void copy(File from, File to, Home home, Result r) throws IOException {
-        if (to.isFile() && to.length() == from.length() && same(from, to)) {
-            r.unchanged++;
-            return;
+    private static void copy(List<Copy> copies, Home home, File project, Result r) throws IOException {
+        for (Copy c : copies) {
+            SafeFiles.checkInput(project, c.from);
+            SafeFiles.checkOutput(home.dir, c.to);
         }
-        write(from, to);
-        r.copied++;
-        if (r.files.size() < LIST_LIMIT) {
-            r.files.add(relative(home.dir, to));
+        for (Copy c : copies) {
+            byte[] bytes = SafeFiles.read(c.from);
+            if (c.to.isFile() && c.to.length() == bytes.length && Arrays.equals(bytes, SafeFiles.read(c.to))) {
+                r.unchanged++;
+                continue;
+            }
+            SafeFiles.write(home.dir, c.to, bytes);
+            c.to.setLastModified(c.from.lastModified());
+            r.copied++;
+            if (r.files.size() < LIST_LIMIT) {
+                r.files.add(relative(home.dir, c.to));
+            }
         }
     }
 
+    /** Copies one file, with its time; a link at `to` is replaced, not followed. */
     static void write(File from, File to) throws IOException {
-        File dir = to.getParentFile();
-        if (!dir.isDirectory() && !dir.mkdirs()) {
-            throw new IOException("无法创建目录 " + dir);
-        }
-        byte[] b = ApiIndex.readAll(new FileInputStream(from));
-        FileOutputStream o = new FileOutputStream(to);
-        try {
-            o.write(b);
-        } finally {
-            o.close();
-        }
+        SafeFiles.mkdirs(to.getParentFile());
+        SafeFiles.replace(to, SafeFiles.read(from), to);
         to.setLastModified(from.lastModified());
-    }
-
-    private static boolean same(File a, File b) throws IOException {
-        return Arrays.equals(ApiIndex.readAll(new FileInputStream(a)), ApiIndex.readAll(new FileInputStream(b)));
     }
 
     static String relative(File root, File f) {

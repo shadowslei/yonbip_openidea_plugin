@@ -26,31 +26,32 @@ final class Modules {
         return new File(dir, "META-INF/module.xml").isFile();
     }
 
-    /** The module.xml name, or null. */
+    /** The module.xml name, or null. It becomes a folder of the Home: refused unless it is one plain name. */
     static String name(File moduleRoot) {
         File xml = new File(moduleRoot, "META-INF/module.xml");
         if (!xml.isFile()) {
             return null;
         }
+        String text;
         try {
             // module.xml is often gb2312; the name is ASCII either way.
-            String text = new String(ApiIndex.readAll(new FileInputStream(xml)), "ISO-8859-1");
-            Matcher m = NAME.matcher(text);
-            return m.find() ? m.group(1).trim() : null;
+            text = new String(ApiIndex.readAll(new FileInputStream(xml)), "ISO-8859-1");
         } catch (IOException e) {
             return null;
         }
+        Matcher m = NAME.matcher(text);
+        return m.find() ? SafeFiles.module(m.group(1).trim(), "（" + xml + " 的 name）") : null;
     }
 
     /** The component a file or folder belongs to: the nearest folder up to the project with module.xml. */
     static File enclosing(File f, File project) {
         File p = f.isDirectory() ? f : f.getParentFile();
-        String root = project.getAbsolutePath();
-        while (p != null && p.getAbsolutePath().startsWith(root)) {
+        java.nio.file.Path root = project.getAbsoluteFile().toPath();
+        while (p != null && p.getAbsoluteFile().toPath().startsWith(root)) {
             if (isModule(p)) {
                 return p;
             }
-            if (p.getAbsolutePath().equals(root)) {
+            if (p.getAbsoluteFile().toPath().equals(root)) {
                 break;
             }
             p = p.getParentFile();
@@ -70,7 +71,7 @@ final class Modules {
             return out;
         }
         for (String path : paths) {
-            File f = new File(path).getAbsoluteFile();
+            File f = SafeFiles.absolute(path);
             int before = out.size();
             if (f.isDirectory()) {
                 below(f, out, 0);

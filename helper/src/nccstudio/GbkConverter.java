@@ -19,7 +19,8 @@ import java.util.List;
  * same character; a byte order mark, which javac rejects in GBK, is dropped.
  *
  * Every file is converted and checked in memory and backed up before the first is written,
- * and a failed write puts the ones already written back.
+ * and a failed write puts the ones already written back. Nothing is read or written through a
+ * symbolic link, and a backup never replaces a file.
  */
 final class GbkConverter {
     static final Charset GBK = Charset.forName("GBK");
@@ -43,12 +44,12 @@ final class GbkConverter {
     /** `files`: project-relative `.java` files, as `SourceEncodings` listed them. */
     static Json convert(File project, List<String> files) throws IOException {
         List<Change> changes = new ArrayList<Change>();
-        String root = project.getCanonicalPath() + File.separator;
         for (String name : files) {
-            File f = new File(project, name);
-            if (!name.endsWith(".java") || !f.getCanonicalPath().startsWith(root)) {
+            File f = SafeFiles.absolute(new File(project, name).getPath());
+            if (!name.endsWith(".java") || !f.toPath().startsWith(SafeFiles.absolute(project.getPath()).toPath())) {
                 throw new Main.UserError("不是项目里的 Java 文件，没有转换任何文件：" + name);
             }
+            SafeFiles.checkNoLinks(project, f);
             byte[] old = ApiIndex.readAll(new FileInputStream(f));
             if (!SourceEncodings.isUtf8(old)) {
                 throw new Main.UserError("文件刚刚被修改过，没有转换任何文件，请再执行一次「更新Home类路径」：" + name);
@@ -67,14 +68,14 @@ final class GbkConverter {
                 if (!Arrays.equals(c.old, ApiIndex.readAll(new FileInputStream(c.file)))) {
                     throw new IOException(HomeCopy.relative(project, c.file) + " 刚刚被修改过");
                 }
-                ProjectSettings.write(c.file, c.now);
+                SafeFiles.writeNoLinks(project, c.file, c.now);
                 written.add(c);
             }
         } catch (IOException e) {
             List<String> left = new ArrayList<String>();
             for (Change c : written) {
                 try {
-                    ProjectSettings.write(c.file, c.old);
+                    SafeFiles.writeNoLinks(project, c.file, c.old);
                 } catch (IOException again) {
                     left.add(HomeCopy.relative(project, c.file));
                 }
@@ -89,17 +90,21 @@ final class GbkConverter {
         File all = new File(project, BACKUPS);
         String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss").format(new Date());
         File dir = new File(all, stamp);
+        SafeFiles.checkNoLinks(project, dir);
         for (int i = 2; dir.exists(); i++) {
             dir = new File(all, stamp + "_" + i);
         }
-        if (!dir.mkdirs()) {
-            throw new IOException("无法创建目录 " + dir);
+        SafeFiles.mkdirs(all);
+        SafeFiles.checkNoLinks(project, dir);
+        Files.createDirectory(dir.toPath());
+        File ignore = new File(all, ".gitignore");
+        SafeFiles.checkNoLinks(project, ignore);
+        if (!ignore.exists()) {
+            SafeFiles.create(project, ignore, "*\n".getBytes(UTF8));
         }
-        Files.write(new File(all, ".gitignore").toPath(), "*\n".getBytes(UTF8));
         for (Change c : changes) {
             File to = new File(dir, HomeCopy.relative(project, c.file));
-            to.getParentFile().mkdirs();
-            Files.write(to.toPath(), c.old);
+            SafeFiles.create(project, to, c.old);
             to.setLastModified(c.file.lastModified());
         }
         return dir;

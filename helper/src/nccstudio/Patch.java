@@ -4,6 +4,10 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -39,6 +43,9 @@ import java.util.zip.ZipOutputStream;
  * their inner classes. Sources without a class and classes the Home's JDK can't load stop the
  * export. So does a class older than its source when the request says `allowStale: false`
  * (the caller then asks the user); otherwise it is only reported.
+ *
+ * Module names must be one folder name, sources must really be in the project and classes in
+ * their output folder ({@link SafeFiles}).
  */
 final class Patch {
     private static final Pattern SRC = Pattern.compile("(?:^|/)src/(public|private|client)/(.+)$");
@@ -61,7 +68,7 @@ final class Patch {
         List<Json> rows = new ArrayList<Json>();
         Set<String> names = new LinkedHashSet<String>();
         for (String p : paths) {
-            File f = new File(p).getAbsoluteFile();
+            File f = SafeFiles.absolute(p);
             // A folder holding several components: each file goes to its own (module "").
             Set<File> inside = f.isDirectory() ? Modules.covered(project, java.util.Collections.singletonList(f.getPath()))
                     : java.util.Collections.<File>emptySet();
@@ -92,7 +99,7 @@ final class Patch {
     private static Json classes(Home home, File project, List<String> paths, ClassOutputs outputs) throws IOException {
         Set<File> sources = new LinkedHashSet<File>();
         for (String p : paths) {
-            javaFiles(new File(p).getAbsoluteFile(), sources);
+            javaFiles(SafeFiles.absolute(p), sources);
         }
         int jdk = home == null ? 0 : home.bundledJdkMajor();
         SimpleDateFormat time = new SimpleDateFormat("yyyy-MM-dd HH:mm");
@@ -246,7 +253,7 @@ final class Patch {
             throw new Main.UserError("导出目录不存在：" + exportDir);
         }
         File zip = new File(exportDir, patchName + ".zip");
-        if (zip.exists() && !Boolean.TRUE.equals(req.get("overwrite"))) {
+        if (Files.exists(zip.toPath(), LinkOption.NOFOLLOW_LINKS) && !Boolean.TRUE.equals(req.get("overwrite"))) {
             throw new Main.UserError("已经有同名补丁：" + zip.getPath() + "。请改补丁名称。");
         }
         if (JsonIn.str(req, "provider").isEmpty()) {
@@ -260,7 +267,7 @@ final class Patch {
             throw new Main.UserError("没有选择要导出的文件");
         }
 
-        File temp = java.nio.file.Files.createTempDirectory("nccstudio-patch").toFile();
+        File temp = Files.createTempDirectory("nccstudio-patch").toFile();
         try {
             Export ex = new Export(home, project, temp, Boolean.TRUE.equals(req.get("includeSrc")),
                     new ClassOutputs(project, strings(req, "outputs")));
@@ -269,27 +276,26 @@ final class Patch {
                     continue;
                 }
                 Map<String, Object> row = (Map<String, Object>) o;
-                File f = new File(JsonIn.str(row, "path")).getAbsoluteFile();
+                File f = SafeFiles.absolute(JsonIn.str(row, "path"));
                 String module = JsonIn.str(row, "module");
                 if (!f.exists()) {
                     ex.warnings.add("已不存在，跳过：" + HomeCopy.relative(project, f));
                     continue;
                 }
                 // "" = each file to the component around it; a name = the user's choice for the whole entry.
-                ex.add(f, module.isEmpty() ? null : module);
+                ex.add(f, module.isEmpty() ? null : SafeFiles.module(module, ""));
             }
             ex.check(Boolean.FALSE.equals(req.get("allowStale")));
             if (ex.count == 0) {
                 throw new Main.UserError("所选文件里没有可以导出的内容");
             }
             writeMetadata(temp, req, ex);
-            File part = new File(exportDir, patchName + ".zip.part");
-            zip(temp, part);
-            if (zip.exists() && !zip.delete()) {
-                throw new IOException("无法覆盖 " + zip);
-            }
-            if (!part.renameTo(zip)) {
-                throw new IOException("无法写入 " + zip);
+            Path part = SafeFiles.temp(zip);
+            try {
+                zip(temp, part.toFile());
+                SafeFiles.move(part, zip.toPath());
+            } finally {
+                Files.deleteIfExists(part);
             }
             return Json.obj().put("ok", true).put("zip", ProjectFiles.slashes(zip.getPath()))
                     .put("files", ex.count).put("classes", ex.classes.size())
@@ -353,12 +359,13 @@ final class Patch {
             if (!done.add(f.getAbsolutePath())) {
                 return;
             }
+            SafeFiles.checkInput(project, f);
             File moduleRoot = Modules.enclosing(f, project);
             if (moduleRoot == null) {
                 moduleRoot = project;
             }
             if (module == null) {
-                module = moduleName(f, project);
+                module = SafeFiles.module(moduleName(f, project), "");
             }
             String rel = HomeCopy.relative(moduleRoot, f);
             modules.add(module);
@@ -446,6 +453,7 @@ final class Patch {
                 stale.add(name + "（" + from + "，" + new SimpleDateFormat("yyyy-MM-dd HH:mm").format(new Date(found.main.lastModified())) + "）");
             }
             for (File c : found.files) {
+                SafeFiles.checkInput(found.dir, c);
                 String relClass = HomeCopy.relative(found.dir, c);
                 put(c, base + "/" + relClass);
                 classes.add(relClass.substring(0, relClass.length() - ".class".length()).replace('/', '.'));
@@ -472,7 +480,9 @@ final class Patch {
         }
 
         private void put(File from, String to) throws IOException {
-            HomeCopy.write(from, new File(temp, to));
+            File file = new File(temp, to);
+            SafeFiles.write(temp, file, SafeFiles.read(from));
+            file.setLastModified(from.lastModified());
             count++;
             entries.add(to);
         }
@@ -618,7 +628,8 @@ final class Patch {
 
     /** Stored (uncompressed) entries relative to `dir`, as the IDEA plugin writes them. */
     static void zip(File dir, File zip) throws IOException {
-        ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip));
+        ZipOutputStream out = new ZipOutputStream(Files.newOutputStream(zip.toPath(),
+                StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE));
         try {
             out.setMethod(ZipOutputStream.STORED);
             addToZip(dir, dir, out);

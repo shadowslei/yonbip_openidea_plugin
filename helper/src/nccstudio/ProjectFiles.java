@@ -2,11 +2,10 @@ package nccstudio;
 
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.nio.charset.Charset;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -45,14 +44,15 @@ final class ProjectFiles {
                     + "请先创建业务组件，或确认项目根目录是否正确：" + project);
         }
         File dotProject = new File(project, ".project");
-        if (!dotProject.exists()) {
-            write(dotProject, eclipseProject(project.getName()));
-        }
         File classpath = new File(project, ".classpath");
+        SafeFiles.checkNoLinks(project, classpath);
+        if (!dotProject.exists()) {
+            SafeFiles.writeNoLinks(project, dotProject, eclipseProject(project.getName()).getBytes(UTF8));
+        }
         File backup = null;
         if (classpath.exists() && !read(classpath).contains(MARKER)) {
             backup = new File(project, ".classpath.bak");
-            copy(classpath, backup);
+            SafeFiles.writeNoLinks(project, backup, SafeFiles.read(classpath));
         }
         StringBuilder sb = new StringBuilder();
         sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -78,7 +78,7 @@ final class ProjectFiles {
         }
         sb.append("\t<classpathentry kind=\"output\" path=\"").append(OUTPUT).append("\"/>\n");
         sb.append("</classpath>\n");
-        write(classpath, sb.toString());
+        SafeFiles.writeNoLinks(project, classpath, sb.toString().getBytes(UTF8));
         return new Written(classpath, backup, names);
     }
 
@@ -112,22 +112,19 @@ final class ProjectFiles {
         block.append("debug-adapter = \"java-debug\"\n");
         block.append("module = \"\"\n");
 
-        File dir = new File(project, ".openidea");
-        if (!dir.isDirectory() && !dir.mkdirs()) {
-            throw new IOException("无法创建目录 " + dir);
-        }
-        File file = new File(dir, "run.toml");
+        File file = new File(project, ".openidea/run.toml");
+        SafeFiles.checkNoLinks(project, file);
         String old = file.isFile() ? read(file) : "";
         String text = replaceConfiguration(old, RUN_CONFIG_ID, block.toString());
         boolean changed = !text.equals(old);
         if (changed) {
-            write(file, text);
+            SafeFiles.writeNoLinks(project, file, text.getBytes(UTF8));
         }
 
         // Earlier versions wrote an IDEA .run.xml for OpenIDEA to import; it would now only
         // be offered again for import.
         File legacy = new File(project, ".run/" + RUN_CONFIG_NAME + ".run.xml");
-        if (legacy.isFile() && read(legacy).contains(MARKER)) {
+        if (legacy.isFile() && !Files.isSymbolicLink(legacy.getParentFile().toPath()) && read(legacy).contains(MARKER)) {
             legacy.delete();
             new File(project, ".run").delete(); // only if empty
         }
@@ -261,22 +258,6 @@ final class ProjectFiles {
         return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;");
     }
 
-    private static void write(File f, String text) throws IOException {
-        File tmp = new File(f.getPath() + ".tmp");
-        OutputStream out = new FileOutputStream(tmp);
-        try {
-            out.write(text.getBytes(UTF8));
-        } finally {
-            out.close();
-        }
-        if (f.exists() && !f.delete()) {
-            throw new IOException("无法覆盖 " + f);
-        }
-        if (!tmp.renameTo(f)) {
-            throw new IOException("无法写入 " + f);
-        }
-    }
-
     static String read(File f) throws IOException {
         InputStream in = new FileInputStream(f);
         try {
@@ -293,9 +274,5 @@ final class ProjectFiles {
         } finally {
             in.close();
         }
-    }
-
-    private static void copy(File from, File to) throws IOException {
-        write(to, read(from));
     }
 }

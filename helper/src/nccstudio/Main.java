@@ -180,7 +180,7 @@ public final class Main {
     }
 
     static File projectDir(Map<String, String> flags) {
-        File project = new File(require(flags, "project")).getAbsoluteFile();
+        File project = SafeFiles.absolute(require(flags, "project"));
         if (!project.isDirectory()) {
             throw new UserError("项目目录不存在：" + project);
         }

@@ -4,10 +4,6 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.nio.file.AtomicMoveNotSupportedException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -57,41 +53,14 @@ final class ProjectSettings {
      * settings the user saved in between are not overwritten.
      */
     static Json replace(File project, File from, String expect) throws IOException {
-        File dir = new File(project, ".openidea");
-        File file = new File(dir, "settings.toml");
+        File file = new File(project, ".openidea/settings.toml");
+        SafeFiles.checkNoLinks(project, file);
         String now = file.isFile() ? hash(ApiIndex.readAll(new FileInputStream(file))) : ABSENT;
         if (!now.equals(expect)) {
             throw new Main.UserError("项目设置（.openidea/settings.toml）刚刚被修改过，没有写入 Libraries，请再执行一次「更新Home类路径」");
         }
-        byte[] text = ApiIndex.readAll(new FileInputStream(from));
-        if (!dir.isDirectory() && !dir.mkdirs()) {
-            throw new IOException("无法创建目录 " + dir);
-        }
-        write(file, text);
+        SafeFiles.writeNoLinks(project, file, ApiIndex.readAll(new FileInputStream(from)));
         return Json.obj().put("ok", true).put("file", file.getPath());
-    }
-
-    /** Replaces or creates `file` in one step, keeping its permissions. */
-    static void write(File file, byte[] bytes) throws IOException {
-        // Through a link, its target is replaced and the link stays.
-        Path target = file.exists() ? file.toPath().toRealPath() : file.toPath();
-        Path tmp = Files.createTempFile(target.getParent(), ".nccstudio", ".tmp");
-        try {
-            Files.write(tmp, bytes);
-            if (Files.exists(target) && Files.getFileStore(target).supportsFileAttributeView("posix")) {
-                Files.setPosixFilePermissions(tmp, Files.getPosixFilePermissions(target));
-            } else if (Files.getFileStore(tmp).supportsFileAttributeView("posix")) {
-                Files.setPosixFilePermissions(tmp,
-                        java.nio.file.attribute.PosixFilePermissions.fromString("rw-r--r--"));
-            }
-            try {
-                Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            } catch (AtomicMoveNotSupportedException e) {
-                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
-            }
-        } finally {
-            Files.deleteIfExists(tmp);
-        }
     }
 
     /** FNV-1a 64, as the plugin's `fnv1a`. */

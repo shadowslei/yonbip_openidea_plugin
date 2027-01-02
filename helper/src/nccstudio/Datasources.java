@@ -2,10 +2,8 @@ package nccstudio;
 
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.lang.reflect.Method;
 import java.net.URL;
 import java.net.URLClassLoader;
@@ -43,8 +41,9 @@ import org.w3c.dom.NodeList;
  * prop.xml is edited as text: only the affected `<dataSource>` blocks and
  * `<securityDataSource>` change, everything else stays byte for byte, and the file is
  * copied to `prop.xml.nccstudio.bak` before each write. Passwords never leave the helper:
- * listings only say whether one is set, and an empty password in a request keeps the
- * stored one. They are encoded with the Home's own `nc.vo.framework.rsa.Encode` when
+ * listings only say whether one is set, and an empty password in a request stands for the
+ * stored one only while type, driver, address, database and user are the stored ones too:
+ * it never goes to another server or account. They are encoded with the Home's own `nc.vo.framework.rsa.Encode` when
  * prop.xml says `<isEncode>true</isEncode>`.
  */
 final class Datasources {
@@ -113,23 +112,14 @@ final class Datasources {
 
     private Json describe(Block b) {
         String url = b.get("databaseUrl");
-        String[] info = isJdbc(url) ? jdbcInfo(url) : new String[] {"", "", odbcDbName(url)};
-        String typeName = notBlank(b.get("databaseSubType")) ? b.get("databaseSubType") : b.get("databaseType");
-        DbType type = type(typeName);
-        String driverType = "";
-        if (type != null) {
-            for (DbDriver d : type.drivers) {
-                if (d.cls.equals(b.get("driverClassName"))) {
-                    driverType = d.type;
-                    break;
-                }
-            }
-        }
+        String[] info = address(url);
+        String typeName = typeName(b);
+        DbDriver driver = driver(b);
         String stored = b.get("password");
         Json j = Json.obj()
                 .put("name", b.name())
                 .put("type", typeName)
-                .put("driverType", driverType)
+                .put("driverType", driver == null ? "" : driver.type)
                 .put("url", url)
                 .put("host", info[0])
                 .put("port", info[1])
@@ -143,22 +133,53 @@ final class Datasources {
         return j;
     }
 
-    // ---------------------------------------------------------------- test
+    private static String typeName(Block b) {
+        return notBlank(b.get("databaseSubType")) ? b.get("databaseSubType") : b.get("databaseType");
+    }
 
-    /** Connects with the form's values; an empty password uses the one stored for `name`. */
-    Json test(Map<String, Object> req) throws Exception {
-        Form f = form(req);
-        String password = JsonIn.raw(req, "password");
-        if (password.isEmpty()) {
-            Block b = block(JsonIn.str(req, "name"));
-            if (b != null && !b.get("password").isEmpty()) {
-                password = decodePassword(b.get("password"));
-                if (password == null) {
-                    throw new Main.UserError("无法解密已保存的密码，请重新输入密码后测试");
+    /** The configured driver `b` uses, or null. */
+    private DbDriver driver(Block b) {
+        DbType type = type(typeName(b));
+        if (type != null) {
+            for (DbDriver d : type.drivers) {
+                if (d.cls.equals(b.get("driverClassName"))) {
+                    return d;
                 }
             }
         }
-        String url = f.url(block(JsonIn.str(req, "name")));
+        return null;
+    }
+
+    /** host, port and database as the form shows them. */
+    private static String[] address(String url) {
+        return isJdbc(url) ? jdbcInfo(url) : new String[] {"", "", odbcDbName(url)};
+    }
+
+    /** The password stored for `source` ("" when none), refused when the form connects elsewhere. */
+    private String storedPassword(Block source, Form f, String user) {
+        String stored = source == null ? "" : source.get("password");
+        if (!stored.isEmpty() && !(f.driver == driver(source) && f.type == type(typeName(source))
+                && f.url(source).equals(source.get("databaseUrl")) && user.equals(source.get("user")))) {
+            throw new Main.UserError("类型、驱动、地址、端口、数据库名或用户改过了，不能沿用数据源 " + source.name()
+                    + " 已保存的密码，请重新输入密码");
+        }
+        return stored;
+    }
+
+    // ---------------------------------------------------------------- test
+
+    /** Connects with the form's values; an empty password uses the one stored for `name`, for the same connection only. */
+    Json test(Map<String, Object> req) throws Exception {
+        Form f = form(req);
+        Block source = block(JsonIn.str(req, "name"));
+        String password = JsonIn.raw(req, "password");
+        if (password.isEmpty()) {
+            password = decodePassword(storedPassword(source, f, JsonIn.str(req, "user")));
+            if (password == null) {
+                throw new Main.UserError("无法解密已保存的密码，请重新输入密码后测试");
+            }
+        }
+        String url = f.url(source);
         long start = System.currentTimeMillis();
         connect(f, url, JsonIn.str(req, "user"), password);
         return Json.obj().put("ok", true).put("url", url).put("millis", System.currentTimeMillis() - start);
@@ -308,13 +329,9 @@ final class Datasources {
             Block source = block(name);
             Block existing = block(target);
             String password = JsonIn.raw(req, "password");
-            String storedPassword;
-            if (password.isEmpty()) {
-                // Keep what the source data source has, as stored.
-                storedPassword = source == null ? "" : source.get("password");
-            } else {
-                storedPassword = encodePassword(password);
-            }
+            // Empty: what the source data source has, as stored.
+            String storedPassword = password.isEmpty() ? storedPassword(source, f, JsonIn.str(req, "user"))
+                    : encodePassword(password);
             String url = f.url(source);
             String updated = (existing != null ? existing.text : templateBlock(source));
             updated = setTag(updated, "dataSourceName", target);
@@ -396,18 +413,10 @@ final class Datasources {
 
     private void write() throws IOException {
         File backup = new File(propFile.getParentFile(), BACKUP);
-        copyFile(propFile, backup);
-        File tmp = new File(propFile.getPath() + ".nccstudio.tmp");
-        OutputStream out = new FileOutputStream(tmp);
-        try {
-            out.write(text.getBytes(charset));
-        } finally {
-            out.close();
-        }
-        if (!propFile.delete() || !tmp.renameTo(propFile)) {
-            copyFile(tmp, propFile);
-            tmp.delete();
-        }
+        SafeFiles.checkOutput(home.dir, propFile);
+        SafeFiles.checkOutput(home.dir, backup);
+        SafeFiles.replace(backup, readBytes(propFile), propFile);
+        SafeFiles.replace(propFile, text.getBytes(charset), propFile);
     }
 
     // ---------------------------------------------------------------- form
@@ -428,10 +437,12 @@ final class Datasources {
         String url(Block existing) {
             String example = driver.url;
             if (existing != null && isJdbc(existing.get("databaseUrl"))) {
-                String typeName = notBlank(existing.get("databaseSubType"))
-                        ? existing.get("databaseSubType") : existing.get("databaseType");
-                if (type.name().equals(typeName) && driver.cls.equals(existing.get("driverClassName"))) {
+                if (type.name().equals(typeName(existing)) && driver.cls.equals(existing.get("driverClassName"))) {
                     example = existing.get("databaseUrl");
+                    String[] info = address(example);
+                    if (host.equals(info[0]) && port.equals(info[1]) && dbName.equals(info[2])) {
+                        return example;
+                    }
                 }
             }
             return isJdbc(example) ? jdbcUrl(example, dbName, host, port) : odbcUrl(example, dbName);
@@ -902,16 +913,6 @@ final class Datasources {
             return out.toByteArray();
         } finally {
             in.close();
-        }
-    }
-
-    private static void copyFile(File from, File to) throws IOException {
-        byte[] bytes = readBytes(from);
-        OutputStream out = new FileOutputStream(to);
-        try {
-            out.write(bytes);
-        } finally {
-            out.close();
         }
     }
 }

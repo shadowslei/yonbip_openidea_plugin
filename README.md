@@ -45,14 +45,14 @@ OpenIDEA 的插件是沙箱里的 WebAssembly 组件，不能像 IDEA 插件那�
 
 - 只改动涉及的 `<dataSource>` 段和 `<securityDataSource>`，其余内容逐字保留；每次写入前把原文件备份为 `ierp/bin/prop.xml.nccstudio.bak`。
 - 和原插件一样：保存后 `securityDataSource` 指向刚保存的数据源（删除后回到 design）；基准库在保存时生效。
-- 密码不会发到对话框页面，也不会出现在命令行里（经 stdin 交给辅助 jar）。密码框留空表示沿用已保存的密码。
+- 密码不会发到对话框页面，也不会出现在命令行里（经 stdin 交给辅助 jar）。密码框留空表示沿用已保存的密码；类型、驱动、地址、端口、库名或用户改过后不能沿用，测试、保存、复制、设为 design 都要重新输入，已保存的密码不会发给别的服务器。
 - `isEncode=true` 时用 Home 自己的 `nc.vo.framework.rsa.Encode`（lib/basic.jar）加密；也能读取 `#` 开头的 AES 密码（需要 `ierp/bin/key.properties`）。
 - 测试连接用 dbdriverset.xml 指定的驱动 jar（Oracle 会加上 orai18n），30 秒超时。
 
 说明：
 
-- Libraries 存在项目的 `.openidea/settings.toml`（`projectStructure.libraries`）里，重新打开项目后仍在，也用于 Java 代码分析和运行配置的 `${classpath}`。本插件只管理名称以「YonBIP Home ·」开头的库：每次更新或切换 Home 时整组替换，所以不要在这些库里手工加 jar，请另建一个库；其他库和设置保持原样。设置文件不是有效的 TOML 或刚被别处改过时不写入，并提示原因。
-- 源码以 GBK 为主而项目没有设置编码时，把项目编码设为 GBK（`editor.encodings.project`）：OpenIDEA 整个项目用一种编码编译，默认 UTF-8，GBK 源码会报 `unmappable character`。已经设置过的不改。GBK 项目里有 UTF-8 的 Java 文件时，会列出来并询问是否转换成 GBK：同意后先备份到项目的 `.openidea/encoding-backup/<时间>/`（不进 Git），全部核对无误才写入，写入失败自动恢复。只改编码，GBK 没有的字（泰文、表情符号等）写成 `\uXXXX` 转义，编译结果不变。不同意就不改源码。
+- Libraries 存在项目的 `.openidea/settings.toml`（`projectStructure.libraries`）里，重新打开项目后仍在，也用于 Java 代码分析和运行配置的 `${classpath}`。本插件只管理名称以「YonBIP Home ·」开头的库：每次更新或切换 Home 时整组替换，所以不要在这些库里手工加 jar，请另建一个库；其他库和设置保持原样。设置文件不是有效的 TOML、刚被别处改过或是符号链接时不写入，并提示原因。
+- 源码以 GBK 为主而项目没有设置编码时，把项目编码设为 GBK（`editor.encodings.project`）：OpenIDEA 整个项目用一种编码编译，默认 UTF-8，GBK 源码会报 `unmappable character`。已经设置过的不改。GBK 项目里有 UTF-8 的 Java 文件时，会列出来并询问是否转换成 GBK：同意后先备份到项目的 `.openidea/encoding-backup/<时间>/`（不进 Git），全部核对无误才写入，写入失败自动恢复。只改编码，GBK 没有的字（泰文、表情符号等）写成 `\uXXXX` 转义，编译结果不变。不同意就不改源码。源码或备份路径上有符号链接时不转换。
 - 项目里原有的、不是本插件生成的 `.classpath` 会先备份成 `.classpath.bak`。
 - 编译输出在 `out/classes`。
 - 运行用的 JDK：Home 自带的 JDK 能在本机运行就用它；从 Linux 服务器拷来的 Home 自带的是 Linux JDK，这时在 macOS 上用 `java_home` 找本机同版本的 JDK（2312 是 17）；都找不到就用 OpenIDEA 的项目 JDK。
@@ -83,6 +83,7 @@ Action 类在项目里有源码时，回车直接打开这个类；没有源码�
 
 - **复制鉴权、upm、rest文件到Home**：每个组件（含 `META-INF/module.xml` 的目录）的 `src/client/yyconfig/**` → `hotwebs/nccloud/WEB-INF/extend/yyconfig/`；`META-INF` 里的 `*.upm`、`*.rest` → `modules/<module.xml 的 name>/META-INF/`。
 - **复制resources目录下文件到Home**：组件里的每个 `resources` 目录 → `<Home>/resources/`。
+- module.xml 的 `name` 必须是单个目录名（不能有 `..`、`/`、`\` 等）；源文件必须在项目里，目标必须在 Home 里，经符号链接指向外面的拒绝。全部检查通过才开始复制。
 - 同名文件覆盖，内容相同的跳过；结果列出复制了哪些文件。中间件运行中需要重启。
 
 ### 导出补丁包
@@ -92,6 +93,7 @@ Action 类在项目里有源码时，回车直接打开这个类；没有源码�
 - 对话框与原插件一致：补丁名称（默认 `patch_补丁_V1_提供者_时间`）、类型、优先级、提供者/部门（必填，会记住）、导出目录、是否带源码、适用版本/OS/中间件/数据库、BUG 列表、安装说明。
 - 结构按 NCC 补丁：`src/public` → `replacement/modules/<模块>/classes`，`src/private` → `modules/<模块>/META-INF/classes`，`src/client` → `hotwebs/nccloud/WEB-INF/classes`，`yyconfig` → `replacement/hotwebs/nccloud/WEB-INF/extend/yyconfig`，`resources` → `replacement/resources`，`META-INF`/`METADATA` → `modules/<模块>/…`，`*.sql` → `sql/`；另生成 `installpatch.xml`、`packmetadata.xml`、`readme.txt`。
 - class 取自项目的编译输出目录：`.classpath` 的 output（默认 `out/classes`）、`out/production/*`（OpenIDEA 和 IDEA 的编译输出），以及 Project Structure 里设置的输出目录。同一个类在多个目录里都有时取最近编译的那一份，内部类 `$*.class` 和主类取自同一个目录。对话框列出每个 Java 文件的 class 来自哪里、什么时候编译的。
+- 模块名（module.xml 或对话框里填写的）必须是单个目录名；所选文件必须在项目里，不读取经符号链接指向外面的文件。
 - 没有编译过的文件，或 class 的 Java 版本高于 Home 自带 JDK（中间件加载不了）时不导出；class 比源码旧时先列出来，确认后才导出。
 
 ## 权限说明
